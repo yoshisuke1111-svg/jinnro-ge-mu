@@ -14,6 +14,7 @@ const Training=require('./training-data');
 const {createConversationLab}=require('./conversation-lab');
 const {createCasualChat}=require('./casual-chat');
 const {createMeaningAi}=require('./meaning-ai');
+const {createQuestionTraining}=require('./question-training');
 const VERSION='0.8.4';
 const token=()=>crypto.randomBytes(32).toString('base64url');
 const normalizeRoomCode=value=>{
@@ -28,12 +29,13 @@ function makeClock(){
   return {now(){return gameBase+(Date.now()-realBase)*speed;},setSpeed(next){const current=this.now();realBase=Date.now();gameBase=current;speed=next;},getSpeed(){return speed;}};
 }
 
-function createApp({tickMs=250,maxRooms=100,adminPassword=process.env.ADMIN_PASSWORD||null,discordWebhook=process.env.DISCORD_WEBHOOK_URL||'',discordNotifyUserId=process.env.DISCORD_NOTIFY_USER_ID||'',publicBaseUrl=process.env.PUBLIC_BASE_URL||'',fetchImpl=globalThis.fetch,sleepImpl=ms=>new Promise(resolve=>setTimeout(resolve,ms)),aiCpu=null,conversationLab=null,casualChat=null,meaningAi=null,collapseDelayMs=7600}={}) {
+function createApp({tickMs=250,maxRooms=100,adminPassword=process.env.ADMIN_PASSWORD||null,discordWebhook=process.env.DISCORD_WEBHOOK_URL||'',discordNotifyUserId=process.env.DISCORD_NOTIFY_USER_ID||'',publicBaseUrl=process.env.PUBLIC_BASE_URL||'',fetchImpl=globalThis.fetch,sleepImpl=ms=>new Promise(resolve=>setTimeout(resolve,ms)),aiCpu=null,conversationLab=null,casualChat=null,meaningAi=null,questionTraining=null,aiRewriteEnabled=String(process.env.AI_CPU_REWRITE_ENABLED||'')==='1',collapseDelayMs=7600}={}) {
   const rooms=new Map(),tickets=new Map(),rates=new Map(),chatRates=new Map(),adminSessions=new Map();
   const ai=aiCpu||createAiCpu({fetchImpl});
   const talk=conversationLab||createConversationLab();
   const casual=casualChat||createCasualChat();
   const meaning=meaningAi||createMeaningAi();
+  const questions=questionTraining||createQuestionTraining();
   const startedReal=Date.now(),recentErrors=[];let requestCount=0,apiCount=0;
   const recordError=(scope,error)=>{recentErrors.push({at:Date.now(),scope,message:String(error?.message||error)});if(recentErrors.length>40)recentErrors.splice(0,recentErrors.length-40);};
   const effectiveAdminPassword=adminPassword||crypto.randomBytes(9).toString('base64url');
@@ -82,7 +84,8 @@ function createApp({tickMs=250,maxRooms=100,adminPassword=process.env.ADMIN_PASS
     '/admin':'public/admin.html','/admin.html':'public/admin.html','/admin.js':'public/admin.js','/admin.css':'public/admin.css',
     '/talk':'public/talk.html','/talk.html':'public/talk.html','/talk.js':'public/talk.js','/talk.css':'public/talk.css',
     '/chat':'public/chat.html','/chat.html':'public/chat.html','/chat.js':'public/chat.js','/chat.css':'public/chat.css',
-    '/meaning':'public/meaning.html','/meaning.html':'public/meaning.html','/meaning.js':'public/meaning.js','/meaning.css':'public/meaning.css'
+    '/meaning':'public/meaning.html','/meaning.html':'public/meaning.html','/meaning.js':'public/meaning.js','/meaning.css':'public/meaning.css',
+    '/questions':'public/questions.html','/questions.html':'public/questions.html','/questions.js':'public/questions.js','/questions.css':'public/questions.css'
   };
   const json=(res,status,obj)=>{if(!res.headersSent)res.writeHead(status,{'Content-Type':'application/json; charset=utf-8','Cache-Control':'no-store'});res.end(JSON.stringify(obj));};
   const send=(res,event,data)=>{
@@ -144,7 +147,9 @@ function createApp({tickMs=250,maxRooms=100,adminPassword=process.env.ADMIN_PASS
       .slice(0,100);
   }
   function ensureAiSeats(entry){
-    if(!ai.enabled||entry.game.phase==='lobby'||entry.game.phase==='ended')return [];
+    // Until the home-grown meaning model is ready, keep Werewolf speech fully rule-based.
+    // External/LLM rewriting is opt-in only through AI_CPU_REWRITE_ENABLED=1.
+    if(!aiRewriteEnabled||!ai.enabled||entry.game.phase==='lobby'||entry.game.phase==='ended')return [];
     const botIds=entry.game.players.filter(p=>p.bot&&!p.silent).map(p=>p.id);
     entry.aiBotIds=botIds;
     return botIds;
@@ -254,7 +259,7 @@ function createApp({tickMs=250,maxRooms=100,adminPassword=process.env.ADMIN_PASS
       startedAt:startedReal,uptimeMs:now-startedReal,node:process.version,pid:process.pid,platform:`${process.platform} ${process.arch}`,
       hostname:os.hostname(),rss:mem.rss,heapUsed:mem.heapUsed,heapTotal:mem.heapTotal,external:mem.external,
       loadavg:os.loadavg(),tickMs,maxRooms,requests:requestCount,apiRequests:apiCount,openStreams:[...rooms.values()].reduce((a,e)=>a+e.clients.size,0),
-      tickets:tickets.size,adminSessions:adminSessions.size,ai:{enabled:ai.enabled,model:ai.model,cpuCount:ai.cpuCount},recentErrors:recentErrors.slice().reverse()
+      tickets:tickets.size,adminSessions:adminSessions.size,ai:{enabled:ai.enabled,rewriteEnabled:!!(aiRewriteEnabled&&ai.enabled),ruleBased:!(aiRewriteEnabled&&ai.enabled),model:ai.model,cpuCount:ai.cpuCount},recentErrors:recentErrors.slice().reverse()
     },rooms:[...rooms.entries()].map(([code,entry])=>{
       const g=entry.game,gameNow=g.now();
       return {code,phase:g.phase,phaseLabel:g.phase,day:g.day,createdAt:g.createdAt,startedAt:g.startedAt,deadline:g.deadline,gameNow,collapsing:!!entry.collapsing,collapseStartedAt:entry.collapseStartedAt||null,
@@ -300,6 +305,34 @@ function createApp({tickMs=250,maxRooms=100,adminPassword=process.env.ADMIN_PASS
       if(req.method==='GET'&&url.pathname==='/health/meaning'){
         const stats=await meaning.stats();
         return json(res,200,{ok:true,...stats});
+      }
+      if(req.method==='GET'&&url.pathname==='/health/questions'){
+        const stats=await questions.stats();
+        return json(res,200,{ok:true,...stats});
+      }
+      if(req.method==='POST'&&url.pathname==='/questions/api'){
+        if(!String(req.headers['content-type']).startsWith('application/json'))return json(res,415,{ok:false,error:'JSONが必要です。'});
+        const body=await readBody(req),action=String(body.action||'');
+        if(action==='start'){
+          budget('questions-start:'+ip,30,300000);
+          const result=await questions.start({
+            name:String(body.name||'').slice(0,20),
+            consent:body.consent===true
+          });
+          return json(res,200,{ok:true,...result});
+        }
+        const sessionId=String(body.sessionId||'').slice(0,80);
+        budget('questions:'+sessionId+':'+ip,100,60000);
+        if(action==='answer'){
+          const result=await questions.answer({
+            sessionId,
+            questionId:String(body.questionId||'').slice(0,20),
+            answer:String(body.answer||'').slice(0,600),
+            skip:body.skip===true
+          });
+          return json(res,200,{ok:true,...result});
+        }
+        throw Error('質問学習の操作が不正です。');
       }
       if(req.method==='POST'&&url.pathname==='/chat/api'){
         if(!String(req.headers['content-type']).startsWith('application/json'))return json(res,415,{ok:false,error:'JSONが必要です。'});
@@ -656,7 +689,7 @@ function createApp({tickMs=250,maxRooms=100,adminPassword=process.env.ADMIN_PASS
         if(entry.collapsing)continue;
         entry.game.tick(Bots);
         Training.sampleSilence(entry,entry.game);
-        queueAiRewrite(entry);
+        if(aiRewriteEnabled)queueAiRewrite(entry);
         if(entry.revision!==entry.game.revision)broadcast(entry);
         if((!entry.cpuWatch&&!entry.game.humans().length)||(!entry.cpuWatch&&!entry.clients.size&&Date.now()-entry.lastEmpty>30*60000)){
           for(const res of entry.clients.values())res.end();
@@ -683,14 +716,15 @@ function createApp({tickMs=250,maxRooms=100,adminPassword=process.env.ADMIN_PASS
     void talk.close?.();
     void casual.close?.();
     void meaning.close?.();
+    void questions.close?.();
     return new Promise(resolve=>{server.close(resolve);server.closeAllConnections();});
   }
-  return {server,rooms,close,adminPassword:effectiveAdminPassword,aiStatus:{enabled:ai.enabled,model:ai.model,cpuCount:ai.cpuCount}};
+  return {server,rooms,close,adminPassword:effectiveAdminPassword,aiStatus:{enabled:ai.enabled,rewriteEnabled:!!(aiRewriteEnabled&&ai.enabled),ruleBased:!(aiRewriteEnabled&&ai.enabled),model:ai.model,cpuCount:ai.cpuCount}};
 }
 if(require.main===module){
   const app=createApp();const port=Number(process.env.PORT||3000),host=process.env.HOST||'0.0.0.0';
   app.server.listen(port,host,()=>{
-    console.log(`Werewolf Game v${VERSION}\nGame:  http://localhost:${port}\nAdmin: http://localhost:${port}/admin\nAI CPU: ${app.aiStatus.enabled?'enabled':'disabled'} (parallel ${app.aiStatus.cpuCount} / ${app.aiStatus.model})\nCtrl+C to stop. Rooms are stored in memory.`);
+    console.log(`Werewolf Game v${VERSION}\nGame:  http://localhost:${port}\nAdmin: http://localhost:${port}/admin\nCPU speech: ${app.aiStatus.ruleBased?'rule-based':'AI rewrite'}${app.aiStatus.rewriteEnabled?' ('+app.aiStatus.model+')':''}\nCtrl+C to stop. Rooms are stored in memory.`);
     if(process.env.AI_TRAIN_ON_BOOT==='1'){
       const {trainAndStoreLatest}=require('./ai/train');
       console.log('SELF_AI_TRAIN_START');
