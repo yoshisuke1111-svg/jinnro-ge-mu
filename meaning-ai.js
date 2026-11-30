@@ -157,7 +157,7 @@ function compareWithModel(a,b,model){
     score:total,
     surface,
     learned,
-    corpus:{messages:model.messages,pairs:model.pairs,vocab:model.vocab},
+    corpus:{messages:model.messages,pairs:model.pairs,vocab:model.vocab,sources:model.sources||{casualMessages:model.messages,questionAnswers:0}},
     left:{tokens:leftBase.base.map(readableToken),learnedConcepts:conceptsFor(a,model)},
     right:{tokens:rightBase.base.map(readableToken),learnedConcepts:conceptsFor(b,model)},
     confidence:model.pairs<20?'very_low':model.pairs<80?'low':model.pairs<300?'medium':'growing'
@@ -204,6 +204,11 @@ function createMeaningAi({
   async function loadModel({force=false}={}){
     if(!force&&Date.now()-cache.at<cacheMs)return cache.model;
     if(!(await init()))return cache.model;
+
+    const rows=[];
+    let casualMessages=0,questionAnswers=0;
+    const errors=[];
+
     try{
       const result=await db.execute({
         sql:`SELECT message_id,room_code,sequence_no,sent_at,participant_id,text,reply_to
@@ -213,14 +218,59 @@ function createMeaningAi({
              LIMIT 2500`,
         args:[]
       });
-      const model=buildSemanticModel(result.rows||[]);
-      cache={at:Date.now(),model};lastError=null;
-      return model;
+      const chatRows=result.rows||[];
+      casualMessages=chatRows.length;
+      rows.push(...chatRows);
     }catch(error){
-      // The human-chat table may not exist before the first chat room is used.
-      lastError=String(error?.message||error);
-      return cache.model;
+      // /chat may not have been used yet.
+      errors.push(String(error?.message||error));
     }
+
+    try{
+      const result=await db.execute({
+        sql:`SELECT answer_id,session_id,question_id,question_text,answer_text,answered_at
+             FROM question_training_answers
+             WHERE skipped=0 AND answer_text<>''
+             ORDER BY answered_at DESC
+             LIMIT 1250`,
+        args:[]
+      });
+      const answers=result.rows||[];
+      questionAnswers=answers.length;
+      for(const row of answers){
+        const base='qa:'+String(row.answer_id);
+        const at=Number(row.answered_at)||0;
+        // Each answer gets its own tiny room, so unrelated questionnaire items are never
+        // treated as consecutive natural conversation.
+        rows.push({
+          message_id:base+':q',
+          room_code:base,
+          sequence_no:1,
+          sent_at:Math.max(0,at-1),
+          participant_id:'question',
+          text:String(row.question_text||''),
+          reply_to:null
+        });
+        rows.push({
+          message_id:base+':a',
+          room_code:base,
+          sequence_no:2,
+          sent_at,
+          participant_id:'human',
+          text:String(row.answer_text||''),
+          reply_to:base+':q'
+        });
+      }
+    }catch(error){
+      // /questions may not have been used yet.
+      errors.push(String(error?.message||error));
+    }
+
+    const model=buildSemanticModel(rows);
+    model.sources={casualMessages,questionAnswers};
+    cache={at:Date.now(),model};
+    lastError=errors.length?errors.join(' | '):null;
+    return model;
   }
 
   async function compare(a,b){
