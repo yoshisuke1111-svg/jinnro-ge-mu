@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#111820">
+<meta name="description" content="大量の固定質問に人間が答え、自作会話AIの学習用データを集めるページ。">
+<title>質問でAIを育てる</title>
+<link rel="stylesheet" href="/questions.css">
+<script src="/questions.js" defer></script>
+</head>
+<body>
+<header class="topbar">
+  <a href="/chat" class="nav">← 雑談 CHAT</a>
+  <div class="brand"><span></span><strong>質問でAIを育てる</strong><small>HUMAN ANSWER DATA</small></div>
+  <a href="/meaning" class="nav right">意味AI →</a>
+</header>
+
+<main>
+  <section id="startPanel" class="card start">
+    <p class="eyebrow">FIXED QUESTION BANK</p>
+    <h1>人間なら、どう答える？</h1>
+    <p class="lead">AIが質問を作るのはまだ先。今は、人間が用意した大量の固定質問にいろんな人が自由に答えて、自然な「質問 → 人間の返答」を集めます。</p>
+    <div class="facts">
+      <div><strong id="bankSize">500+</strong><span>固定質問</span></div>
+      <div><strong>ランダム</strong><span>毎回ちがう順番</span></div>
+      <div><strong>自由文</strong><span>正解はなし</span></div>
+    </div>
+    <div class="notice">
+      <strong>回答はAI研究用データとして保存されます</strong>
+      <p>名前は表示名だけで構いません。住所・学校名・パスワードなど、個人を特定できる情報や秘密は書かないでください。答えたくない質問はスキップできます。</p>
+    </div>
+    <label>表示名 <small>空欄なら「匿名」</small><input id="name" maxlength="20" autocomplete="nickname" placeholder="名前"></label>
+    <label class="consent"><input id="consent" type="checkbox"><span>回答を自作AIの学習・検証用データとして保存することに同意する</span></label>
+    <button id="start" class="primary">質問を始める</button>
+    <p id="startError" class="error"></p>
+  </section>
+
+  <section id="questionPanel" class="card question-card" hidden>
+    <div class="progress-head">
+      <div>
+        <p id="category" class="eyebrow">QUESTION</p>
+        <strong id="position">1 / 555</strong>
+      </div>
+      <div class="counts"><span>回答 <b id="answered">0</b></span><span>スキップ <b id="skipped">0</b></span></div>
+    </div>
+    <div class="track"><span id="trackFill"></span></div>
+
+    <blockquote id="context" class="context" hidden></blockquote>
+    <h2 id="question">質問</h2>
+
+    <form id="answerForm">
+      <label for="answer">あなたならどう答える？</label>
+      <textarea id="answer" rows="5" maxlength="600" placeholder="自然に答えてください。短くても長くてもOK。"></textarea>
+      <div class="answer-meta"><span id="charCount">0 / 600</span><span>Ctrl + Enter でも送信</span></div>
+      <div class="actions">
+        <button id="skip" type="button">答えにくいのでスキップ</button>
+        <button id="submit" class="primary" type="submit">回答して次へ →</button>
+      </div>
+    </form>
+    <p id="saveState" class="save-state"></p>
+  </section>
+
+  <section id="donePanel" class="card done" hidden>
+    <p class="eyebrow">THANK YOU</p>
+    <h1>ここまでの回答を保存した。</h1>
+    <p>全部答える必要はありません。別の人が答えると、同じ質問にも違う自然な返答が集まっていきます。</p>
+    <button id="restart" class="primary">別のランダム順でもう一度</button>
+    <a href="/chat">人間同士の雑談も集める →</a>
+  </section>
+</main>
+
+<div id="toast" class="toast" hidden></div>
+<footer>固定質問 → 人間の返答 → 意味AIの教師データ</footer>
+</body>
+</html>
