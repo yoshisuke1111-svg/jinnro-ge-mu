@@ -21,7 +21,13 @@ async function compare(){
       for(const item of items){const s=document.createElement('span');s.textContent=item.token;box.append(s);}
     };
     render('conceptA',data.left?.learnedConcepts);render('conceptB',data.right?.learnedConcepts);
-    $('corpus').textContent='学習元：人間の雑談 '+Number(data.corpus?.messages||0).toLocaleString('ja-JP')+'発言 / 返答ペア '+Number(data.corpus?.pairs||0).toLocaleString('ja-JP')+'組 / 学習表現 '+Number(data.corpus?.vocab||0).toLocaleString('ja-JP');
+    {
+      const src=data.corpus?.sources||{};
+      const parts=[];
+      if(Number(src.casualMessages||0))parts.push('雑談 '+Number(src.casualMessages).toLocaleString('ja-JP')+'発言');
+      if(Number(src.questionAnswers||0))parts.push('固定質問の人間回答 '+Number(src.questionAnswers).toLocaleString('ja-JP')+'件');
+      $('corpus').textContent='学習元：'+(parts.length?parts.join(' + '):'まだ人間データなし')+' / 意味ペア '+Number(data.corpus?.pairs||0).toLocaleString('ja-JP')+'組 / 学習表現 '+Number(data.corpus?.vocab||0).toLocaleString('ja-JP');
+    }
     $('result').hidden=false;$('result').scrollIntoView({behavior:'smooth',block:'nearest'});
   }catch(err){toast(err.message);}
   finally{$('compare').disabled=false;$('compare').textContent='意味の近さを比べる';}
