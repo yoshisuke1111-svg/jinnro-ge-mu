@@ -146,7 +146,18 @@
     }
     return res;
   }
-  $('join').onclick=()=>runButton($('join'),'参加中…',()=>directJoin($('code').value));
+  $('joinForm').addEventListener('submit',e=>{
+    e.preventDefault();
+    void runButton($('join'),'参加中…',()=>directJoin($('code').value));
+  });
+  $('code').addEventListener('input',()=>{
+    const el=$('code'),start=el.selectionStart,end=el.selectionEnd;
+    const next=el.value.normalize('NFKC').replace(/\s+/g,'').toUpperCase();
+    if(next!==el.value){
+      el.value=next;
+      try{el.setSelectionRange(start,end);}catch{}
+    }
+  });
   storage('sessionStorage','removeItem','ww-join-request');
   $('roomBrowser').hidden=true;
   $('name').addEventListener('keydown',e=>{if(e.key==='Enter'&&!$('code').value)$('practice').click();});
