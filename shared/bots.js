@@ -510,7 +510,7 @@
     const gameTalk=/人狼|村人|村側|狼|黒狼|占い|占い師|霊媒|役職|CO|ＣＯ|投票|票先|吊り|処刑|黒|白|怪し|疑|信用|信じ|噛み|襲撃|護衛|守る|対抗|真偽|判定|狂人|狂信者|妖狐|生存者|パン屋|猫又|共有者|てるてる|疫病神|復讐者|恋人|チーター|リセッター|泥棒|墓荒らし|レベラー|投票候補/.test(compact);
     let kind='none';
     if(/^(おは|こんにちは|こんばんは|よろしく|やあ|どうも|初めまして|はじめまして)/.test(compact))kind='greeting';
-    if(/どれに対して|何に対して|何のこと|何について|どの話|どの発言|それって何|何を指して|何の質問|どれの理由/.test(compact)&&question)kind='clarify';
+    else if(/どれに対して|何に対して|何のこと|何について|どの話|どの発言|それって何|何を指して|何の質問|どれの理由/.test(compact)&&question)kind='clarify';
     else if(/投票|票先|吊り|処刑/.test(compact)&&question)kind='vote';
     else if(/役職|何者|CO|ＣＯ|カミングアウト/.test(compact)&&question)kind='role';
     else if(/占い|占い師|霊媒|判定/.test(compact)&&question)kind='seer';
@@ -544,7 +544,7 @@
     if(i.kind==='none'||i.kind==='casual'||i.kind==='agreement'||i.kind==='disagreement'||i.kind==='apology')return 0;
     // Do not make CPUs butt into ordinary human chatter. A single CPU may answer a
     // clear question/greeting, but statements are left alone unless the CPU is named.
-    const answerable=i.question||['greeting','thanks','smalltalk_question','personal_question','ability_question','why_question','casual_question'].includes(i.kind);
+    const answerable=i.gameTalk||i.question||['greeting','thanks','smalltalk_question','personal_question','ability_question','why_question','casual_question'].includes(i.kind);
     if(!answerable)return 0;
     const candidates=v.players.filter(p=>p.alive&&p.bot).map(p=>p.id).sort();
     if(!candidates.length)return 0;
