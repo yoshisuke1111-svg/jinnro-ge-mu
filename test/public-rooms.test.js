@@ -16,7 +16,7 @@ async function rooms(base){
   return {res,json:await res.json()};
 }
 
-test('online rooms are publicly discoverable while solo practice rooms stay hidden',async()=>{
+test('online rooms can still be discovered while solo practice rooms stay hidden',async()=>{
   const app=createApp({tickMs:1000000,adminPassword:'x'});
   await new Promise(resolve=>app.server.listen(0,'127.0.0.1',resolve));
   const base='http://127.0.0.1:'+app.server.address().port;
@@ -31,114 +31,73 @@ test('online rooms are publicly discoverable while solo practice rooms stay hidd
     const codes=listed.json.rooms.map(r=>r.code);
     assert.ok(codes.includes('PUBLIC1'));
     assert.ok(!codes.includes('SOLOHIDE'));
-    const publicRoom=listed.json.rooms.find(r=>r.code==='PUBLIC1');
-    assert.equal(publicRoom.host,'公開ホスト');
-    assert.equal(publicRoom.players,1);
-    assert.equal(publicRoom.joinable,true);
   }finally{await app.close();}
 });
 
-test('a new player must be approved by the host before a seat is created',async()=>{
+test('classic room-code joining creates a seat immediately without host approval',async()=>{
   const app=createApp({tickMs:1000000,adminPassword:'x'});
   await new Promise(resolve=>app.server.listen(0,'127.0.0.1',resolve));
   const base='http://127.0.0.1:'+app.server.address().port;
   try{
-    const made=await api(base,'create',{name:'HOST',roomCode:'APPROVE'});
+    const made=await api(base,'create',{name:'HOST',roomCode:'DIRECT1'});
     assert.equal(made.res.status,200,JSON.stringify(made.json));
 
-    const direct=await api(base,'join',{name:'GUEST',code:'APPROVE'},'APPROVE','');
-    assert.equal(direct.res.status,400);
-    assert.match(direct.json.error,/許可|参加申請/);
-    assert.equal(app.rooms.get('APPROVE').game.players.length,1);
-
-    const requested=await api(base,'request_join',{name:'GUEST',code:'APPROVE'},'APPROVE','');
-    assert.equal(requested.res.status,200,JSON.stringify(requested.json));
-    assert.ok(requested.json.requestId);
-
-    const hostState=await api(base,'state',{},'APPROVE',made.json.token);
-    assert.equal(hostState.res.status,200,JSON.stringify(hostState.json));
-    assert.deepEqual(hostState.json.state.joinRequests.map(r=>r.name),['GUEST']);
-
-    const approved=await api(base,'approve_join',{requestId:requested.json.requestId},'APPROVE',made.json.token);
-    assert.equal(approved.res.status,200,JSON.stringify(approved.json));
-    assert.equal(approved.json.status,'approved');
-
-    const status=await api(base,'join_status',{requestId:requested.json.requestId},'APPROVE','');
-    assert.equal(status.res.status,200,JSON.stringify(status.json));
-    assert.equal(status.json.status,'approved');
-    assert.ok(status.json.approvalToken);
-
-    const joined=await api(base,'join',{
-      name:'GUEST',code:'APPROVE',requestId:requested.json.requestId,approvalToken:status.json.approvalToken
-    },'APPROVE','');
+    const joined=await api(base,'join',{name:'GUEST',code:'DIRECT1'},'DIRECT1','');
     assert.equal(joined.res.status,200,JSON.stringify(joined.json));
-    assert.ok(joined.json.recoveryKey);
-    assert.equal(app.rooms.get('APPROVE').game.players.filter(p=>!p.bot).length,2);
-
-    const guestState=await api(base,'state',{},'APPROVE',joined.json.token);
-    assert.deepEqual(guestState.json.state.joinRequests,[]);
+    assert.equal(joined.json.state.me.name,'GUEST');
+    assert.ok(joined.json.token);
+    assert.equal(app.rooms.get('DIRECT1').game.players.filter(p=>!p.bot).length,2);
   }finally{await app.close();}
 });
 
-test('host can reject a join request and rejected applicant never gets a seat',async()=>{
+test('same name reclaims its classic seat even without the recovery key',async()=>{
   const app=createApp({tickMs:1000000,adminPassword:'x'});
   await new Promise(resolve=>app.server.listen(0,'127.0.0.1',resolve));
   const base='http://127.0.0.1:'+app.server.address().port;
   try{
-    const made=await api(base,'create',{name:'HOST',roomCode:'REJECT'});
-    const requested=await api(base,'request_join',{name:'NOPE',code:'REJECT'},'REJECT','');
-    assert.equal(requested.res.status,200,JSON.stringify(requested.json));
-
-    const rejected=await api(base,'reject_join',{requestId:requested.json.requestId},'REJECT',made.json.token);
-    assert.equal(rejected.res.status,200,JSON.stringify(rejected.json));
-    assert.equal(rejected.json.status,'rejected');
-
-    const status=await api(base,'join_status',{requestId:requested.json.requestId},'REJECT','');
-    assert.equal(status.json.status,'rejected');
-    assert.equal(status.json.approvalToken,null);
-    assert.equal(app.rooms.get('REJECT').game.players.length,1);
-  }finally{await app.close();}
-});
-
-test('solo practice uses silent seats that act but never chat',async()=>{
-  const app=createApp({tickMs:1000000,adminPassword:'x'});
-  await new Promise(resolve=>app.server.listen(0,'127.0.0.1',resolve));
-  const base='http://127.0.0.1:'+app.server.address().port;
-  try{
-    const made=await api(base,'create',{name:'練習者',roomCode:'SILENT1',solo:true,role:'seer'});
+    const made=await api(base,'create',{name:'ウラン',roomCode:'URANBACK'});
     assert.equal(made.res.status,200,JSON.stringify(made.json));
-    const entry=app.rooms.get('SILENT1'),g=entry.game;
-    const silent=g.players.filter(p=>p.silent);
-    assert.equal(entry.solo,true);
-    assert.equal(silent.length,7);
-    assert.ok(silent.every(p=>p.bot));
+
+    const rejoined=await api(base,'join',{name:'ウラン',code:'URANBACK'},'URANBACK','');
+    assert.equal(rejoined.res.status,200,JSON.stringify(rejoined.json));
+    assert.equal(rejoined.json.rejoined,true);
+    assert.equal(rejoined.json.playerId,made.json.playerId);
+  }finally{await app.close();}
+});
+
+test('solo practice has speaking rule-based CPUs again',async()=>{
+  const app=createApp({tickMs:1000000,adminPassword:'x'});
+  await new Promise(resolve=>app.server.listen(0,'127.0.0.1',resolve));
+  const base='http://127.0.0.1:'+app.server.address().port;
+  try{
+    const made=await api(base,'create',{name:'練習者',roomCode:'SPEAK1',solo:true,role:'seer'});
+    assert.equal(made.res.status,200,JSON.stringify(made.json));
+    const g=app.rooms.get('SPEAK1').game;
+    const cpus=g.players.filter(p=>p.bot);
+    assert.equal(cpus.length,7);
+    assert.ok(cpus.every(p=>!p.silent));
 
     g.start();
     g.startDiscussion();
-    for(const p of silent){p.brain.nextTalk=0;p.brain.actionAt=0;}
+    for(const p of cpus){p.brain.nextTalk=0;p.brain.actionAt=0;}
     g.botTalkAt=0;
     g.tick(Bots);
-    assert.equal(g.messages.filter(m=>m.playerId&&g.byId(m.playerId)?.silent).length,0);
-
-    g.startVote();
-    for(const p of silent)p.brain.actionAt=0;
-    g.tick(Bots);
-    assert.ok(Object.keys(g.votes).some(id=>g.byId(id)?.silent));
+    assert.ok(g.messages.some(m=>m.playerId&&g.byId(m.playerId)?.bot&&m.channel==='public'));
   }finally{await app.close();}
 });
 
-test('a second applicant cannot retrieve another pending request id by copying the name',async()=>{
+test('online room host can add and remove CPUs from the lobby',async()=>{
   const app=createApp({tickMs:1000000,adminPassword:'x'});
   await new Promise(resolve=>app.server.listen(0,'127.0.0.1',resolve));
   const base='http://127.0.0.1:'+app.server.address().port;
   try{
-    await api(base,'create',{name:'HOST',roomCode:'DUPREQ'});
-    const first=await api(base,'request_join',{name:'SAME',code:'DUPREQ'},'DUPREQ','');
-    assert.equal(first.res.status,200,JSON.stringify(first.json));
+    const made=await api(base,'create',{name:'HOST',roomCode:'ONLINECPU'});
+    const added=await api(base,'bots',{count:4},'ONLINECPU',made.json.token);
+    assert.equal(added.res.status,200,JSON.stringify(added.json));
+    assert.equal(app.rooms.get('ONLINECPU').game.players.filter(p=>p.bot).length,4);
 
-    const second=await api(base,'request_join',{name:'SAME',code:'DUPREQ'},'DUPREQ','');
-    assert.equal(second.res.status,400);
-    assert.match(second.json.error,/すでに/);
-    assert.equal(second.json.requestId,undefined);
+    const reduced=await api(base,'bots',{count:2},'ONLINECPU',made.json.token);
+    assert.equal(reduced.res.status,200,JSON.stringify(reduced.json));
+    assert.equal(app.rooms.get('ONLINECPU').game.players.filter(p=>p.bot).length,2);
   }finally{await app.close();}
 });
