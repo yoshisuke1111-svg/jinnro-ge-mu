@@ -87,6 +87,11 @@ button,input,select,summary,a{-webkit-tap-highlight-color:transparent}
   .phase-info{min-width:0}
   .phase-info p{overflow-wrap:anywhere}
 }
+.join-row input#code{
+  position:relative;z-index:2;pointer-events:auto!important;user-select:text!important;
+  -webkit-user-select:text!important;touch-action:manipulation;min-height:46px;
+}
+.join-row input#code:focus{outline:2px solid var(--accent);outline-offset:2px}
 @media(prefers-reduced-motion:reduce){html{scroll-behavior:auto}}
 </style>
 <script src="/shared/rules.js" defer></script>
@@ -135,7 +140,11 @@ button,input,select,summary,a{-webkit-tap-highlight-color:transparent}
         <input id="customCode" placeholder="例：JINRO-1 / 放課後" aria-label="作成する部屋コード" maxlength="16" autocomplete="off" autocapitalize="characters" spellcheck="false" enterkeyhint="done">
         <button id="create" class="secondary full">オンラインの部屋を作る</button>
         <p class="caption room-code-help">3〜16文字。文字・数字・「-」「_」が使えます。同じコードの部屋がある場合は作成できません。</p>
-        <div class="join-row"><input id="code" placeholder="部屋コード" aria-label="参加する部屋コード" maxlength="16" autocomplete="off" autocapitalize="characters" spellcheck="false" enterkeyhint="go"><button id="join" class="secondary">参加</button></div>
+        <form id="joinForm" class="join-row" autocomplete="off">
+          <label class="sr-only" for="code">参加する部屋コード</label>
+          <input id="code" type="text" inputmode="text" placeholder="部屋コードを入力" aria-label="参加する部屋コード" maxlength="16" autocomplete="off" autocorrect="off" autocapitalize="characters" spellcheck="false" enterkeyhint="go">
+          <button id="join" class="secondary" type="submit">参加</button>
+        </form>
       </div>
       <p id="entryNote" class="entry-note">招待URLを開くと部屋コードが自動で入ります。切断しても、同じ部屋コードと同じ名前で自分の席へすぐ復帰できます。</p>
     </div>
