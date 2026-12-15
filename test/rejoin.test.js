@@ -61,22 +61,24 @@ test('unknown name cannot enter a game already in progress',async()=>{
   }finally{await app.close();}
 });
 
-test('matching a visible player name is not enough to steal that seat',async()=>{
+test('exact matching name can reclaim the same seat like the classic join flow',async()=>{
   const app=createApp({tickMs:1000000,adminPassword:'x'});
   await new Promise(resolve=>app.server.listen(0,'127.0.0.1',resolve));
   const base='http://127.0.0.1:'+app.server.address().port;
   try{
-    const made=await api(base,'create',{name:'戻る人',roomCode:'REJOIN3'});
+    const made=await api(base,'create',{name:'ウラン',roomCode:'REJOIN3'});
     assert.equal(made.res.status,200,JSON.stringify(made.json));
 
-    const denied=await api(base,'join',{
-      name:'戻る人',
+    const rejoined=await api(base,'join',{
+      name:'ウラン',
       code:made.json.code,
-      recoveryKey:'not-the-real-recovery-key'
+      recoveryKey:'stale-or-missing-key'
     },made.json.code,'');
 
-    assert.equal(denied.res.status,400);
-    assert.match(denied.json.error,/同じ名前の席/);
+    assert.equal(rejoined.res.status,200,JSON.stringify(rejoined.json));
+    assert.equal(rejoined.json.rejoined,true);
+    assert.equal(rejoined.json.playerId,made.json.playerId);
+    assert.ok(rejoined.json.token);
   }finally{await app.close();}
 });
 
@@ -96,6 +98,62 @@ test('a stale session token can still recover when the stable recovery key is va
     assert.equal(rejoined.json.rejoined,true);
     assert.equal(rejoined.json.playerId,made.json.playerId);
     assert.notEqual(rejoined.json.token,'stale-session-token');
+  }finally{await app.close();}
+});
+
+test('online room host can add speaking CPUs again',async()=>{
+  const app=createApp({tickMs:1000000,adminPassword:'x'});
+  await new Promise(resolve=>app.server.listen(0,'127.0.0.1',resolve));
+  const base='http://127.0.0.1:'+app.server.address().port;
+  try{
+    const made=await api(base,'create',{name:'ホスト',roomCode:'CPURESTORE'});
+    assert.equal(made.res.status,200,JSON.stringify(made.json));
+
+    const changed=await api(base,'bots',{count:3},made.json.code,made.json.token);
+    assert.equal(changed.res.status,200,JSON.stringify(changed.json));
+
+    const g=app.rooms.get(made.json.code).game;
+    const cpus=g.players.filter(p=>p.bot);
+    assert.equal(cpus.length,3);
+    assert.ok(cpus.every(p=>p.silent===false));
+  }finally{await app.close();}
+});
+
+test('solo practice uses speaking CPUs instead of silent seats',async()=>{
+  const app=createApp({tickMs:1000000,adminPassword:'x'});
+  await new Promise(resolve=>app.server.listen(0,'127.0.0.1',resolve));
+  const base='http://127.0.0.1:'+app.server.address().port;
+  try{
+    const made=await api(base,'create',{name:'ソロ',solo:true,role:'seer'});
+    assert.equal(made.res.status,200,JSON.stringify(made.json));
+    const cpus=app.rooms.get(made.json.code).game.players.filter(p=>p.bot);
+    assert.equal(cpus.length,7);
+    assert.ok(cpus.every(p=>p.silent===false));
+  }finally{await app.close();}
+});
+
+test('disconnected human becomes CPU-proxied after 15 seconds and exact-name rejoin takes control back',async()=>{
+  const app=createApp({tickMs:1000000,adminPassword:'x'});
+  await new Promise(resolve=>app.server.listen(0,'127.0.0.1',resolve));
+  const base='http://127.0.0.1:'+app.server.address().port;
+  try{
+    const made=await api(base,'create',{name:'ウラン',roomCode:'PROXYBACK'});
+    const entry=app.rooms.get(made.json.code),g=entry.game;
+    g.setBots(3);
+    g.applyConfig({...g.config,roles:preset(4)});
+    g.start();
+
+    const p=g.byId(made.json.playerId);
+    g.disconnect(p.id);
+    p.disconnectedAt=g.now()-16000;
+    g.tick(require('../shared/bots'));
+    assert.equal(p.auto,true);
+
+    const rejoined=await api(base,'join',{name:'ウラン',code:made.json.code},made.json.code,'');
+    assert.equal(rejoined.res.status,200,JSON.stringify(rejoined.json));
+    assert.equal(rejoined.json.playerId,p.id);
+    assert.equal(p.connected,true);
+    assert.equal(p.auto,false);
   }finally{await app.close();}
 });
 
