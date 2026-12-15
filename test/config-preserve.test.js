@@ -18,19 +18,18 @@ async function approvedJoin(base,made,name){
   return api(base,'join',{name,code:made.code,requestId:requested.json.requestId,approvalToken:status.json.approvalToken},made.code,'');
 }
 
-test('normal online rooms reject CPU additions through the public game API',async()=>{
+test('normal online rooms allow CPU additions without rewriting the role configuration',async()=>{
   const app=createApp({tickMs:1000000,adminPassword:'x'});
   await new Promise(resolve=>app.server.listen(0,'127.0.0.1',resolve));
   const base='http://127.0.0.1:'+app.server.address().port;
   try{
-    const made=await api(base,'create',{name:'ホスト',roomCode:'NOCPU'});
+    const made=await api(base,'create',{name:'ホスト',roomCode:'CPUOK'});
     assert.equal(made.res.status,200,JSON.stringify(made.json));
     const before=JSON.parse(JSON.stringify(app.rooms.get(made.json.code).game.config.roles));
 
     const changed=await api(base,'bots',{count:6},made.json.code,made.json.token);
-    assert.equal(changed.res.status,400);
-    assert.match(changed.json.error,/CPUを追加できません/);
-    assert.equal(app.rooms.get(made.json.code).game.players.length,1);
+    assert.equal(changed.res.status,200,JSON.stringify(changed.json));
+    assert.equal(app.rooms.get(made.json.code).game.players.filter(p=>p.bot).length,6);
     assert.deepEqual(app.rooms.get(made.json.code).game.config.roles,before);
   }finally{await app.close();}
 });
@@ -52,15 +51,15 @@ test('an approved new human joining does not auto-add a villager',async()=>{
   }finally{await app.close();}
 });
 
-test('browser has no normal CPU-count control and exposes the public room browser',()=>{
+test('browser exposes classic CPU controls and direct room-code joining',()=>{
   const source=fs.readFileSync(path.join(__dirname,'..','public','app.js'),'utf8');
   const html=fs.readFileSync(path.join(__dirname,'..','public','index.html'),'utf8');
-  assert.doesNotMatch(source,/\$\('setBots'\)\.onclick/);
-  assert.doesNotMatch(html,/id="cpuCount"/);
-  assert.match(html,/id="roomBrowser"/);
-  assert.match(html,/id="joinRequestsBox"/);
-  assert.match(source,/request_join/);
-  assert.match(source,/approve_join/);
+  assert.match(source,/\$\('setBots'\)\.onclick/);
+  assert.match(html,/id="cpuCount"/);
+  assert.match(html,/id="joinForm"/);
+  assert.match(html,/id="code"/);
+  assert.match(source,/directJoin/);
+  assert.doesNotMatch(source,/requestJoin\(/);
 });
 
 test('board player tap keeps its centering transform on mobile',()=>{
