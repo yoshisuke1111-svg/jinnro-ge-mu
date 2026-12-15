@@ -506,10 +506,10 @@
     const text=String(msg?.text||''),compact=text.replace(/\s+/g,'');
     const subject=v.players.filter(p=>p.id!==me.id&&p.id!==msg?.playerId).sort((a,b)=>b.name.length-a.name.length).find(p=>compact.includes(p.name));
     const direct=msg?.meta?.target===me.id||compact.includes(me.name);
-    const question=/[?？]|どう思|どう見|どうする|誰|どこ|教えて|聞きたい|意見|なんで|なぜ|理由|本物|偽|好き|嫌い|何食べ|何して|どうだった/.test(compact);
+    const question=/[?？]|どう思|どう見|どうする|誰|どこ|教えて|聞きたい|意見|なんで|なぜ|理由|本物|偽|好き|嫌い|何食べ|何して|どうだった|できる|出来る|わかる|分かる/.test(compact);
     const gameTalk=/人狼|村人|村側|狼|黒狼|占い|占い師|霊媒|役職|CO|ＣＯ|投票|票先|吊り|処刑|黒|白|怪し|疑|信用|信じ|噛み|襲撃|護衛|守る|対抗|真偽|判定|狂人|狂信者|妖狐|生存者|パン屋|猫又|共有者|てるてる|疫病神|復讐者|恋人|チーター|リセッター|泥棒|墓荒らし|レベラー|投票候補/.test(compact);
     let kind='none';
-    if(/^(おは|こんにちは|こんばんは|よろしく|やあ|どうも)/.test(compact))kind='greeting';
+    if(/^(おは|こんにちは|こんばんは|よろしく|やあ|どうも|初めまして|はじめまして)/.test(compact))kind='greeting';
     if(/どれに対して|何に対して|何のこと|何について|どの話|どの発言|それって何|何を指して|何の質問|どれの理由/.test(compact)&&question)kind='clarify';
     else if(/投票|票先|吊り|処刑/.test(compact)&&question)kind='vote';
     else if(/役職|何者|CO|ＣＯ|カミングアウト/.test(compact)&&question)kind='role';
@@ -518,6 +518,15 @@
     else if(/怪し|人狼|黒い|疑って|誰|どこ/.test(compact)&&question&&gameTalk)kind='suspect';
     else if(question&&gameTalk)kind='opinion';
     else if(gameTalk)kind='opinion';
+    else if(/ありがとう|ありがと|助かった|感謝/.test(compact))kind='thanks';
+    else if(/ごめん|すまん|すみません|間違えた|ミスった/.test(compact))kind='apology';
+    else if(/^(うん|そう|せや|たしかに|確かに|なるほど|わかる|分かる)[。！!？?]*$/.test(compact))kind='agreement';
+    else if(/^(いや|違う|ちがう|そうじゃない|ちゃう)[。！!？?]*$/.test(compact))kind='disagreement';
+    else if(/元気|調子どう|どうしてる|何してる|なにしてる/.test(compact)&&question)kind='smalltalk_question';
+    else if(/名前|何歳|なんさい|どこ住|好きな|嫌いな|趣味/.test(compact)&&question)kind='personal_question';
+    else if(/できる|出来る|話せる|喋れる|しゃべれる|言える/.test(compact)&&question)kind='ability_question';
+    else if(/なんで|なぜ|どうして/.test(compact)&&question)kind='why_question';
+    else if(question)kind='casual_question';
     else if(compact.length>=2)kind='casual';
     return {kind,direct,subject,question,gameTalk,text:compact};
   }
@@ -530,12 +539,16 @@
       const q=[...v.messages].reverse().find(m=>m.id<msg.id&&m.day===v.day&&m.channel==='public'&&m.meta?.kind==='question'&&m.meta.target===sender.id&&v.players.find(p=>p.id===m.playerId)?.bot);
       if(q)return q.playerId===v.me.id?4:0;
     }
-    if(namedBot)return namedBot.id===v.me.id?3:0;
-    if(i.direct)return 3;
-    if(i.kind==='none')return 0;
+    if(namedBot)return namedBot.id===v.me.id?4:0;
+    if(i.direct)return 4;
+    if(i.kind==='none'||i.kind==='casual'||i.kind==='agreement'||i.kind==='disagreement'||i.kind==='apology')return 0;
+    // Do not make CPUs butt into ordinary human chatter. A single CPU may answer a
+    // clear question/greeting, but statements are left alone unless the CPU is named.
+    const answerable=i.question||['greeting','thanks','smalltalk_question','personal_question','ability_question','why_question','casual_question'].includes(i.kind);
+    if(!answerable)return 0;
     const candidates=v.players.filter(p=>p.alive&&p.bot).map(p=>p.id).sort();
     if(!candidates.length)return 0;
-    return candidates[hash(String(msg.id)+'|free-reply')%candidates.length]===v.me.id?1:0;
+    return candidates[hash(String(msg.id)+'|free-reply')%candidates.length]===v.me.id?2:0;
   }
   function replySpeech(v,b){
     const me=v.me,msg=v.messages.find(m=>m.id===b.replyMessageId&&m.channel==='public');
@@ -564,22 +577,43 @@
     if(msg.meta?.kind==='trust'&&msg.meta.target===me.id){
       return {text:choose(v,'reply-trust-'+msg.id,[`${msg.name}がそう見てるのは分かった。自分もまだ決め打ちはしない。`,`白く見てくれるのはありがたいけど、そこだけで固めなくていいと思う。`,`了解。自分は引き続き発言と投票を見てる。`])};
     }
-    if(intent.kind==='casual'){
-      const raw=String(msg.text||'').trim(),compact=raw.replace(/\s+/g,'');
-      if(/わろ|笑|草|w{2,}|ｗ{2,}/i.test(compact))return {text:choose(v,'reply-casual-laugh-'+msg.id,['草','何わろてんねん','笑ってるやん'])};
-      if(/悲し|かなしい|つらい|しんどい/.test(compact))return {text:choose(v,'reply-casual-sad-'+msg.id,['どうしたん','急に悲しくなってるやん','何があったん'])};
-      if(/腹減|おなかす|お腹す|飯|ごはん|食べたい/.test(compact))return {text:choose(v,'reply-casual-food-'+msg.id,['腹減ってるん？','飯の話になったな','何食べたいん'])};
-      if([...raw].length<=18&&!/[?？!！]/.test(raw))return {text:choose(v,'reply-casual-noun-'+msg.id,[`急に${raw}`,`${raw}は急すぎる`,`なんで${raw}なん`])};
-      return {text:choose(v,'reply-casual-other-'+msg.id,['急にどうしたん','何の話なんそれ','その話どっから来たん'])};
-    }
     if(intent.kind==='greeting'){
-      return {text:choose(v,'reply-greeting-'+msg.id,{
-        casual:['おはよう。今日も発言と票を見ながら考える。','おはよう。まだ決め打ちはせず見ていくよ。'],
-        soft:['おはよう。今日もゆっくり材料を見ていこう。','おはよう。まずはみんなの話を聞きたいかな。'],
-        polite:['おはようございます。今日も発言と投票を見て考えます。','おはようございます。まずは皆さんの意見を聞きたいです。'],
-        blunt:['おはよう。まず発言を見る。','おはよう。今日も材料から見る。'],
-        analytical:['おはよう。今日も公開情報から整理する。','おはよう。まず昨日までの票と発言を確認する。']
-      }[p])};
+      const raw=String(msg.text||'').replace(/\s+/g,'');
+      const hello=/こんばんは/.test(raw)?['こんばんは','こんばんはー','どうも']: /こんにちは/.test(raw)?['こんにちは','こんにちはー','どうも']: /初めまして|はじめまして/.test(raw)?['はじめまして','よろしく','はじめまして よろしく']:['おはよ','おはよう','おは'];
+      return {text:choose(v,'reply-greeting-'+msg.id,hello)};
+    }
+    if(intent.kind==='thanks')return {text:choose(v,'reply-thanks-'+msg.id,['どういたしまして','ええよ','気にせんで'])};
+    if(intent.kind==='apology')return {text:choose(v,'reply-apology-'+msg.id,['大丈夫','気にせんで','了解'])};
+    if(intent.kind==='agreement')return {text:choose(v,'reply-agree-'+msg.id,['うん','せやな','そうやね'])};
+    if(intent.kind==='disagreement')return {text:choose(v,'reply-disagree-'+msg.id,['そっか','なるほど','じゃあ違うか'])};
+    if(intent.kind==='ability_question'){
+      const t=intent.text;
+      if(/話せる|喋れる|しゃべれる|言える/.test(t))return {text:choose(v,'reply-ability-talk-'+msg.id,['まあ話せるよ','多少なら','うん 話せる'])};
+      return {text:choose(v,'reply-ability-'+msg.id,['たぶんできる','できると思う','やってみないと分からん'])};
+    }
+    if(intent.kind==='smalltalk_question'){
+      if(/元気|調子どう/.test(intent.text))return {text:choose(v,'reply-how-'+msg.id,['まあまあ','元気やで','普通かな'])};
+      if(/何してる|なにしてる/.test(intent.text))return {text:choose(v,'reply-doing-'+msg.id,['今はここ見てる','話見てた','特に何も'])};
+    }
+    if(intent.kind==='personal_question'){
+      if(/名前/.test(intent.text))return {text:choose(v,'reply-name-'+msg.id,[`${me.name}やで`,`${me.name}`,`名前は${me.name}`])};
+      if(/好きな|趣味/.test(intent.text))return {text:choose(v,'reply-like-'+msg.id,['特に決めてないな','そのへんはまだないかな','今はあんまりない'])};
+      return {text:choose(v,'reply-personal-'+msg.id,['それは秘密で','そこは特に決めてない','分からん'])};
+    }
+    if(intent.kind==='why_question')return {text:choose(v,'reply-why-'+msg.id,['どのこと？','何について？','もうちょい具体的に言って'])};
+    if(intent.kind==='casual_question'){
+      const raw=String(msg.text||'').trim(),compact=raw.replace(/\s+/g,'');
+      if(/何|なに/.test(compact)&&[...compact].length<=6)return {text:choose(v,'reply-what-'+msg.id,['ん？','どうした？','なに？'])};
+      if(/わかる|分かる/.test(compact))return {text:choose(v,'reply-understand-'+msg.id,['だいたいは','たぶん','内容による'])};
+      return {text:choose(v,'reply-casual-question-'+msg.id,['どうやろ','たぶん','それは分からん'])};
+    }
+    if(intent.kind==='casual'){
+      const compact=String(msg.text||'').replace(/\s+/g,'');
+      if(/わろ|笑|草|w{2,}|ｗ{2,}/i.test(compact))return {text:choose(v,'reply-casual-laugh-'+msg.id,['草','笑','わろた'])};
+      if(/悲し|かなしい|つらい|しんどい/.test(compact))return {text:choose(v,'reply-casual-sad-'+msg.id,['大丈夫？','それはしんどいな','どうしたん'])};
+      if(/腹減|おなかす|お腹す|飯|ごはん|食べたい/.test(compact))return {text:choose(v,'reply-casual-food-'+msg.id,['分かる','腹減るな','何か食べたいな'])};
+      // Generic statements are intentionally not mirrored back as "急に○○".
+      return intent.direct?{text:choose(v,'reply-casual-direct-'+msg.id,['うん','なるほど','そうなんや'])}:null;
     }
     if(intent.kind==='vote'){
       const voted=ownLastVote(v);
