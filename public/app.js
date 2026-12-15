@@ -58,7 +58,7 @@
     const finish=()=>{
       if(session){storage('sessionStorage','removeItem','ww3-'+session.code);storage('localStorage','removeItem','ww3-recovery-'+session.code);}
       session=null;state=null;
-      $('room').hidden=true;$('entrance').hidden=false;$('roomBrowser').hidden=offline;
+      $('room').hidden=true;$('entrance').hidden=false;$('roomBrowser').hidden=true;
       if(!offline){const url=new URL(location.href);url.search='';history.replaceState(null,'',url);}
       document.body.classList.remove('room-collapsing','collapse-fall');
       for(const el of fragments){
@@ -91,7 +91,7 @@
     onError(message){toast(message,true);},
     onRemoved(message){
       if(session){storage('sessionStorage','removeItem','ww3-'+session.code);storage('localStorage','removeItem','ww3-recovery-'+session.code);}
-      session=null;state=null;$('room').hidden=true;$('entrance').hidden=false;$('roomBrowser').hidden=offline;refreshRooms();toast(message,true);
+      session=null;state=null;$('room').hidden=true;$('entrance').hidden=false;$('roomBrowser').hidden=true;toast(message,true);
     },
     onRoomCollapse(payload){playRoomCollapse(payload);}
   });
@@ -132,65 +132,23 @@
   $('practice').onclick=()=>runButton($('practice'),'準備中…',async()=>enter(await call('create',{name:$('name').value,solo:true,role:$('practiceRole').value})));
   $('create').onclick=()=>runButton($('create'),'部屋を作成中…',async()=>enter(await call('create',{name:$('name').value,roomCode:$('customCode').value.trim()})));
 
-  function clearPendingJoin(){
-    clearTimeout(pendingJoinTimer);pendingJoinTimer=null;pendingJoin=null;
-    storage('sessionStorage','removeItem','ww-join-request');
-    $('joinPending').hidden=true;
-  }
-  function showPendingJoin(){
-    if(!pendingJoin)return;
-    $('joinPending').hidden=false;
-    $('joinPendingTitle').textContent='参加許可を待っています';
-    $('joinPendingText').textContent=`${pendingJoin.code} · ${pendingJoin.name} で申請中`;
-  }
-  async function pollJoinStatus(){
-    clearTimeout(pendingJoinTimer);
-    if(!pendingJoin||session)return;
-    try{
-      const res=await transport.request('join_status',{code:pendingJoin.code,requestId:pendingJoin.requestId});
-      if(res.status==='approved'&&res.approvalToken){
-        const joined=await transport.request('join',{name:pendingJoin.name,code:pendingJoin.code,requestId:pendingJoin.requestId,approvalToken:res.approvalToken});
-        clearPendingJoin();enter(joined);toast('部屋主に許可されました。入室します。');return;
-      }
-      if(res.status==='rejected'){clearPendingJoin();toast('参加申請は部屋主に拒否されました。',true);refreshRooms();return;}
-      if(res.status==='expired'){clearPendingJoin();toast('参加申請の有効時間が切れました。もう一度申請してください。',true);refreshRooms();return;}
-      showPendingJoin();pendingJoinTimer=setTimeout(pollJoinStatus,1400);
-    }catch(e){
-      $('joinPendingTitle').textContent='参加申請を確認中';
-      $('joinPendingText').textContent=e.message||'再確認しています';
-      pendingJoinTimer=setTimeout(pollJoinStatus,3000);
-    }
-  }
-  async function requestJoin(code){
+  async function directJoin(code){
     const name=$('name').value.trim();
     if(!name){toast('先にプレイヤー名を入力してください。',true);$('name').focus();return null;}
     code=String(code||'').trim().toUpperCase();
-    if(!code){toast('部屋を選んでください。',true);return null;}
-    try{
-      const res=await transport.request('request_join',{name,code});
-      pendingJoin={code,name,requestId:res.requestId};
-      storage('sessionStorage','setItem','ww-join-request',JSON.stringify(pendingJoin));
-      showPendingJoin();pollJoinStatus();toast('部屋主へ参加申請を送りました。');return res;
-    }catch(e){toast(e.message,true);return null;}
+    if(!code){toast('部屋コードを入力してください。',true);$('code').focus();return null;}
+    const oldToken=storage('sessionStorage','getItem','ww3-'+code)||'';
+    const recoveryKey=storage('localStorage','getItem','ww3-recovery-'+code)||'';
+    const res=await call('join',{name,code,token:oldToken,recoveryKey});
+    if(res){
+      enter(res);
+      if(res.rejoined)toast('自分の席へ復帰しました。CPU代行を終了しました。');
+    }
+    return res;
   }
-  $('join').onclick=()=>runButton($('join'),'申請中…',()=>requestJoin($('code').value));
-  $('cancelJoinWait').onclick=()=>clearPendingJoin();
-
-  function phaseLabel(phase){return ({lobby:'募集中',reveal:'開始直後',night:'対戦中',dawn:'対戦中',discussion:'対戦中',vote:'対戦中',execution:'対戦中',ended:'終了'})[phase]||phase;}
-  async function refreshRooms(){
-    if(offline||session||document.hidden)return;
-    try{
-      const res=await fetch('/rooms',{cache:'no-store'}),data=await res.json();
-      if(!res.ok||!data.ok)throw Error(data.error||'部屋一覧を取得できません。');
-      const box=$('publicRooms'),rooms=data.rooms||[];
-      box.innerHTML=rooms.length?rooms.map(r=>`<article class="public-room-card ${r.joinable?'joinable':'closed'}"><div class="public-room-main"><div><strong>${esc(r.code)}</strong><span>${esc(r.host)}の部屋</span></div><div class="public-room-meta"><span>${r.players}人</span><span>${esc(phaseLabel(r.phase))}</span>${r.pending?'<span>申請 '+r.pending+'</span>':''}</div></div><button type="button" data-public-room="${esc(r.code)}" ${r.joinable?'':'disabled'}>${r.joinable?'参加申請':'参加不可'}</button></article>`).join(''):'<p class="caption">現在、公開中の部屋はありません。自分で部屋を作るとここに表示されます。</p>';
-      box.querySelectorAll('[data-public-room]').forEach(b=>b.onclick=()=>{const code=b.dataset.publicRoom;$('code').value=code;requestJoin(code);});
-    }catch(e){$('publicRooms').innerHTML='<p class="caption">部屋一覧を取得できませんでした。更新してください。</p>';}
-  }
-  $('refreshRooms').onclick=refreshRooms;
-  const storedRequest=storage('sessionStorage','getItem','ww-join-request');
-  if(storedRequest){try{pendingJoin=JSON.parse(storedRequest);showPendingJoin();pollJoinStatus();}catch{clearPendingJoin();}}
-  refreshRooms();roomListTimer=setInterval(refreshRooms,5000);
+  $('join').onclick=()=>runButton($('join'),'参加中…',()=>directJoin($('code').value));
+  storage('sessionStorage','removeItem','ww-join-request');
+  $('roomBrowser').hidden=true;
   $('name').addEventListener('keydown',e=>{if(e.key==='Enter'&&!$('code').value)$('practice').click();});
   function inviteUrl(){const url=new URL(location.href);if(state?.code)url.search='?room='+encodeURIComponent(state.code);return url.toString();}
   $('copy').onclick=async()=>{const url=inviteUrl();try{await navigator.clipboard.writeText(url);toast('招待URLをコピーしました。');}catch{window.prompt('この招待URLをコピーしてください。',url);}};
@@ -206,7 +164,7 @@
   document.querySelectorAll('[data-mobile-view]').forEach(b=>b.addEventListener('click',()=>setMobileView(b.dataset.mobileView)));
   setMobileView('board');
   $('leave').onclick=()=>{
-    if(state&&!['lobby','ended'].includes(state.phase)&&!confirm(offline?'練習を終了しますか？':'退出しますか？席は残りますが、再参加するまで自動で会話や投票はしません。'))return;
+    if(state&&!['lobby','ended'].includes(state.phase)&&!confirm(offline?'練習を終了しますか？':'退出しますか？切断後はCPUが代行します。'))return;
     transport.stop();if(offline){state=null;$('room').hidden=true;$('entrance').hidden=false;$('roomBrowser').hidden=true;}else location.assign(location.pathname);
   };
   $('motionToggle').onclick=()=>{
@@ -216,10 +174,10 @@
   $('helpOpen').onclick=()=>$('helpDialog').showModal();$('helpClose').onclick=()=>$('helpDialog').close();
   for(const id of ['helpDialog','tarotDialog'])$(id).addEventListener('click',e=>{if(e.target===$(id))$(id).close();});
   $('helpContent').innerHTML=`
-    <p class="help-intro">オンライン対戦は人間だけで4〜30人。一人練習では会話しない無言参加者を入れて進行を試せます。盤面では発言を吹き出し、疑い・判定・投票を矢印で表示します。</p>
+    <p class="help-intro">人間1人からCPU込み4〜30人で遊べます。オンライン部屋にもCPUを追加できます。盤面では発言を吹き出し、疑い・判定・投票を矢印で表示します。</p>
     <div class="rules-note"><strong>盤面の矢印</strong><br>「怪しい」「白寄り」「質問」は全員が使えます。占い・霊媒の判定矢印も全員が出せるため、騙りも可能です。矢印はあくまで発言者の主張です。投票先は投票中には他人へ公開せず、結果発表時に濃い矢印で一斉表示します。</div>
     <div class="rules-note"><strong>秘密カード</strong><br>役職・占い結果・霊媒結果は本人だけにカードで表示されます。カードはタップでめくれ、放置時も自動で確認して閉じます。必要なら「自分」画面から役職カードを再確認できます。</div>
-    <div class="rules-note"><strong>無言参加者</strong><br>一人練習専用です。会話やCOは一切せず、ゲームを止めないための投票・夜行動だけ自動で行います。通常のオンライン部屋には追加できません。</div>
+    <div class="rules-note"><strong>CPU</strong><br>CPUは公開情報と自分の能力結果だけを使います。性格ごとに口調・発言量・慎重さ・反応速度・疑い方が異なり、質問、白寄り評価、直接返信も行います。</div>
     <div class="help-roles">${ROLE_IDS.map(k=>`<article class="role-help"><h3>${esc(ROLES[k].icon)} ${esc(ROLES[k].name)}<small>${teams[ROLES[k].team]}</small></h3><p>${esc(ROLES[k].text)}</p><p class="win">勝利：${esc(ROLES[k].win)}</p></article>`).join('')}<article class="role-help"><h3>♡ 恋人<small>追加状態・第三陣営</small></h3><p>${esc(LOVER.text)}</p></article></div>`;
 
   function markDirty(){settingsDirty=true;$('dirtyHint').textContent='未保存の変更があります';updateSum();if(state)$('start').disabled=false;}
@@ -231,6 +189,7 @@
   async function saveDraft(){const res=await call('config',draft());if(!res)return false;settingsDirty=false;settingsVersion=-1;$('dirtyHint').textContent='保存しました';if(state)renderSettings(state);return true;}
   $('saveSettings').onclick=saveDraft;$('start').onclick=async()=>{if(settingsDirty&&!(await saveDraft()))return;await call('start');};
   $('fillVillagers').onclick=()=>{const other=ROLE_IDS.filter(k=>k!=='villager').reduce((a,k)=>a+(Number($('count-'+k).value)||0),0);$('count-villager').value=Math.max(0,state.players.length-other);markDirty();};
+  $('setBots').onclick=async()=>{await runButton($('setBots'),'変更中…',()=>call('bots',{count:Number($('cpuCount').value)}));};
   document.querySelectorAll('[data-preset]').forEach(b=>b.onclick=async()=>{const kind=b.dataset.preset;settingsDirty=false;settingsVersion=-1;await call('preset',{kind});});
   $('soloRole').onchange=async()=>{settingsDirty=false;settingsVersion=-1;const role=$('soloRole').value;const n=Math.max(role==='lover'?6:4,state.players.length);const res=await call('solo',{role,count:n});if(res)toast('練習役職に合わせた基本配役に変更しました。');};
   $('shortTimes').onclick=()=>{$('time-discussion').value=20;$('time-night').value=10;$('time-other').value=8;$('time-vote').value=10;markDirty();};
@@ -252,24 +211,22 @@
 
   function renderSettings(s){
     $('hostControls').hidden=!s.host;$('guestControls').hidden=s.host;
-    const silent=s.players.filter(p=>p.silent).length,human=s.players.filter(p=>!p.bot).length;
-    $('playerSummary').textContent=s.solo?`あなた＋無言参加者 ${silent}人`:`参加者 ${human}人`;
+    const human=s.players.filter(p=>!p.bot).length,cpu=s.players.filter(p=>p.bot).length;
+    $('playerSummary').textContent=`人間 ${human} ＋ CPU ${cpu}`;
     $('guestConfig').textContent=ROLE_IDS.filter(k=>s.config.roles[k]).map(k=>`${ROLES[k].name} ${s.config.roles[k]}`).join(' / ');
-    if(!settingsDirty&&settingsVersion!==s.configVersion){for(const k of ROLE_IDS)$('count-'+k).value=s.config.roles[k];for(const k of ['discussion','night','other','vote'])$('time-'+k).value=s.config.times[k];$('lovers').checked=s.config.lovers;$('firstNightSafe').checked=s.config.firstNightSafe;$('soloRole').value=s.config.testRole||'';$('dirtyHint').textContent='保存済み';settingsVersion=s.configVersion;}
-    $('soloRoleLabel').hidden=!s.solo;$('configErrors').textContent=s.validation.join('\n');$('start').disabled=!settingsDirty&&s.validation.length>0;updateSum();
-
-    const requests=s.host?(s.joinRequests||[]):[];
-    $('joinRequestsBox').hidden=!s.host||s.solo||!requests.length;
-    $('joinRequestCount').textContent=String(requests.length);
-    const ids=new Set(requests.map(r=>r.id));
-    if(s.host&&!s.solo)for(const r of requests)if(!lastJoinRequestIds.has(r.id))toast(`${r.name}から参加申請が届きました。`);
-    lastJoinRequestIds=ids;
-    $('joinRequests').innerHTML=requests.map(r=>`<div class="join-request-row"><div><strong>${esc(r.name)}</strong><small>参加を希望しています</small></div><div><button type="button" class="approve" data-approve="${esc(r.id)}">許可</button><button type="button" class="reject" data-reject="${esc(r.id)}">拒否</button></div></div>`).join('');
-    $('joinRequests').querySelectorAll('[data-approve]').forEach(b=>b.onclick=()=>runButton(b,'許可中…',()=>call('approve_join',{requestId:b.dataset.approve})));
-    $('joinRequests').querySelectorAll('[data-reject]').forEach(b=>b.onclick=()=>runButton(b,'拒否中…',()=>call('reject_join',{requestId:b.dataset.reject})));
+    $('cpuCount').max=Math.max(0,30-human);
+    if(!settingsDirty&&settingsVersion!==s.configVersion){
+      for(const k of ROLE_IDS)$('count-'+k).value=s.config.roles[k];
+      for(const k of ['discussion','night','other','vote'])$('time-'+k).value=s.config.times[k];
+      $('lovers').checked=s.config.lovers;$('firstNightSafe').checked=s.config.firstNightSafe;
+      $('soloRole').value=s.config.testRole||'';$('cpuCount').value=cpu;
+      $('dirtyHint').textContent='保存済み';settingsVersion=s.configVersion;
+    }
+    $('soloRoleLabel').hidden=!s.solo;$('configErrors').textContent=s.validation.join('\n');
+    $('start').disabled=!settingsDirty&&s.validation.length>0;updateSum();
   }
   function playerHtml(p,s){
-    const sub=[p.silent?'無言参加者':p.bot?'自動参加者':'HUMAN',p.id===s.me.id?'あなた':'',p.host?'部屋主':'',!p.connected&&!p.bot?'切断中':'',!p.alive?'幽霊':''].filter(Boolean).join(' · '),index=s.players.findIndex(t=>t.id===p.id)%5;
+    const sub=[p.bot?'CPU':'HUMAN',p.id===s.me.id?'あなた':'',p.host?'部屋主':'',!p.connected&&!p.bot?'切断中':'',p.auto?'代行中':'',!p.alive?'幽霊':''].filter(Boolean).join(' · '),index=s.players.findIndex(t=>t.id===p.id)%5;
     const role=p.role?`<div class="player-sub">${esc(ROLES[p.role]?.name||p.role)}${p.lover?' ♡':''}${p.won?' <span class="win-mark">WIN</span>':''}</div>`:'';
     return `<div class="player-row ${p.id===s.me.id?'me':''} ${p.alive?'':'dead'}"><span class="avatar v${index}" aria-hidden="true">${esc([...p.name][0])}</span><div class="player-meta"><div class="player-name">${esc(p.name)}</div><div class="player-sub">${esc(sub)}</div>${role}</div></div>`;
   }
@@ -292,7 +249,7 @@
     return bits;
   }
   function renderIdentity(s){
-    const r=ROLES[s.me.role];$('aliveStatus').textContent=s.me.auto?'自動処理中':s.me.alive?'生存':'幽霊';
+    const r=ROLES[s.me.role];$('aliveStatus').textContent=s.me.auto?'CPU代行中':s.me.alive?'生存':'幽霊';
     if(s.phase==='ended'&&r){$('myRole').textContent=r.name;$('roleSymbol').textContent=r.icon;$('myRoleTeam').textContent=s.me.lover?'恋人陣営':teams[r.team];$('roleText').textContent=r.text;$('allies').textContent=roleSecrets(s).join('\n');}
     else{$('myRole').textContent='役職カードを見る';$('roleSymbol').textContent='☾';$('myRoleTeam').textContent='ゆっくり確認できます';$('roleText').textContent='役職は常時表示しません。必要な時だけカードを開けます。';$('allies').textContent='';}
   }
@@ -346,7 +303,7 @@
     const a=$('actions');a.innerHTML='';const text=(tag,value,cls)=>{const e=document.createElement(tag);e.textContent=value;if(cls)e.className=cls;a.append(e);};
     if(s.phase==='ended'){text('h2','対戦終了');text('p','全員の役職が公開されています。','caption');return;}
     if(!s.me.alive){text('h2','幽霊として観戦中');text('p','盤面と幽霊チャットで最後まで見られます。','caption ghost-notice');return;}
-    if(s.me.auto){text('h2','自動処理中');text('p','次のフェーズで操作が戻ります。','caption');return;}
+    if(s.me.auto){text('h2','CPUが代行しています');text('p','再接続すると操作を取り戻せます。','caption');return;}
     if(s.phase==='reveal'){text('h2','役職カード');text('p','カードは自動表示されます。見逃した場合は上の「役職カードを見る」から再確認できます。','caption');return;}
     if(s.phase==='discussion'){text('h2','話し合い');text('p','盤面の相手をタップすると、疑い・白寄り・質問・判定主張を矢印で出せます。','caption');return;}
     if(['dawn','execution'].includes(s.phase)){text('h2',s.phase==='dawn'?'朝の発表':'投票結果');text('p','中央のナレーションと盤面を確認してください。','caption');return;}
