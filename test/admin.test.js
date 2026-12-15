@@ -181,10 +181,9 @@ test('admin can kick a human seat and invalidate its reconnect session',async()=
 
     const oldSession=await post(base,'/api',{event:'state',code:'KICKROOM',token:oldToken,data:{}});
     assert.equal(oldSession.res.status,401);
-    const oldRecoveryAttempt=await post(base,'/api',{event:'join',code:'KICKROOM',token:'',data:{name:'GUEST',code:'KICKROOM',recoveryKey:oldRecovery}});
-    assert.equal(oldRecoveryAttempt.res.status,400);
-
-    const rejoin=await approvedJoin(base,made.json,'GUEST');
+    // The old recovery key no longer points at a seat after a kick. In the restored
+    // classic lobby flow the same display name may simply create a fresh seat directly.
+    const rejoin=await post(base,'/api',{event:'join',code:'KICKROOM',token:'',data:{name:'GUEST',code:'KICKROOM',recoveryKey:oldRecovery}});
     assert.equal(rejoin.res.status,200,JSON.stringify(rejoin.json));
     assert.notEqual(rejoin.json.playerId,oldId);
   }finally{await app.close();}
