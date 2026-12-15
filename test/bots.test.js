@@ -188,6 +188,7 @@ test('CPU reply message keeps the exact human message id',()=>{
   assert.equal(responder?.id,named.id);
   responder.brain.replyMessageId=source.id;
   responder.brain.replyAt=0;
+  responder.brain.lastSeenPublicId=source.id;
   g.botTalkAt=0;
   g.tick(Bots);
   const reply=[...g.messages].reverse().find(m=>m.playerId===responder.id&&m.meta?.replyTo===source.id);
