@@ -105,6 +105,12 @@ function createApp({tickMs=250,maxRooms=100,adminPassword=process.env.ADMIN_PASS
     for(const [key,id] of entry.recovery||[])if(id===pid)return key;
     return '';
   }
+  function ensureRecovery(entry,pid){
+    const existing=recoveryFor(entry,pid);
+    if(existing)return existing;
+    entry.recovery=entry.recovery||new Map();
+    const key=token();entry.recovery.set(key,pid);return key;
+  }
   function pendingJoinRequests(entry){
     const now=Date.now(),requests=entry.joinRequests||new Map();
     for(const [id,r] of requests){
@@ -600,6 +606,8 @@ function createApp({tickMs=250,maxRooms=100,adminPassword=process.env.ADMIN_PASS
         const suppliedRecovery=String(data.recoveryKey||'');
         if(!pid&&suppliedRecovery)pid=entry.recovery?.get(suppliedRecovery)||null;
         if(event==='join'){
+          // Old-style direct joining: room code + name is enough in the lobby.
+          // If the exact same human name already owns a seat, reclaim that seat immediately.
           if(body.token&&!entry.sessions.has(body.token))secret='';
           if(pid&&!game.byId(pid)){
             if(secret)entry.sessions.delete(secret);
@@ -615,28 +623,33 @@ function createApp({tickMs=250,maxRooms=100,adminPassword=process.env.ADMIN_PASS
             const previous=entry.clients.get(pid);
             if(previous){send(previous,'replaced',{message:'同じ席を新しい画面で開いたため、接続を引き継ぎます。'});entry.clients.delete(pid);previous.end();}
             const existing=game.byId(pid);existing.auto=false;game.connect(pid);
-            if(game.phase!=='lobby')game.system(existing.name+'が対戦に復帰しました。');
+            if(game.phase!=='lobby')game.system(existing.name+'が対戦に復帰しました。CPU代行を終了します。');
             broadcast(entry);
-            return json(res,200,{ok:true,code,token:secret,recoveryKey:recoveryFor(entry,pid),playerId:pid,ticket:streamTicket(entry,pid),state:roomView(entry,pid),rejoined:true});
+            return json(res,200,{ok:true,code,token:secret,recoveryKey:ensureRecovery(entry,pid),playerId:pid,ticket:streamTicket(entry,pid),state:roomView(entry,pid),rejoined:true});
           }
           if(!pid){
             const requestedName=validName(data.name);
             const existing=game.players.find(p=>!p.bot&&p.name===requestedName);
-            if(existing)throw Error('同じ名前の席があります。本人は元のブラウザから復帰してください。');
-            if(game.phase!=='lobby')throw Error('対戦中です。参加済みの人だけ復帰できます。');
-            if(entry.solo||entry.cpuWatch)throw Error('この部屋には新規参加できません。');
-            const requestId=String(data.requestId||''),approvalToken=String(data.approvalToken||'');
-            const request=entry.joinRequests?.get(requestId);
-            if(!request||request.status!=='approved'||request.name!==requestedName||request.approvalUntil<Date.now()||!approvalToken||request.approvalToken!==approvalToken){
-              throw Error('新規参加には部屋主の許可が必要です。先に参加申請を送ってください。');
+            if(existing){
+              pid=existing.id;secret=token();
+              for(const [sessionToken,sessionPid] of entry.sessions)if(sessionPid===pid)entry.sessions.delete(sessionToken);
+              entry.sessions.set(secret,pid);
+              const previous=entry.clients.get(pid);
+              if(previous){send(previous,'replaced',{message:'同じ名前で参加し直したため、この接続を新しい画面へ引き継ぎます。'});entry.clients.delete(pid);previous.end();}
+              existing.auto=false;game.connect(pid);
+              if(game.phase!=='lobby')game.system(existing.name+'が対戦に復帰しました。CPU代行を終了します。');
+              broadcast(entry);
+              return json(res,200,{ok:true,code,token:secret,recoveryKey:ensureRecovery(entry,pid),playerId:pid,ticket:streamTicket(entry,pid),state:roomView(entry,pid),rejoined:true});
             }
-            pid=crypto.randomUUID();secret=token();const newRecoveryKey=token();game.addPlayer({id:pid,name:requestedName});entry.sessions.set(secret,pid);entry.recovery=entry.recovery||new Map();entry.recovery.set(newRecoveryKey,pid);
-            request.status='joined';request.decidedAt=Date.now();request.approvalToken=null;
-            // 参加人数が変わっても配役は自動変更しない。必要なら部屋主が配役を調整する。
+            if(game.phase!=='lobby')throw Error('対戦中です。参加済みの名前を入力すると自分の席へ復帰できます。');
+            if(entry.solo||entry.cpuWatch)throw Error('この部屋には新規参加できません。');
+            pid=crypto.randomUUID();secret=token();game.addPlayer({id:pid,name:requestedName});entry.sessions.set(secret,pid);
+            ensureRecovery(entry,pid);
+            // CPU人数と配役は別設定。人間が増えても配役は勝手に変えない。
             game.configVersion++;game.system(`${game.name(pid)}が参加しました。`);
           }
           game.connect(pid);broadcast(entry);
-          return json(res,200,{ok:true,code,token:secret,recoveryKey:recoveryFor(entry,pid),playerId:pid,ticket:streamTicket(entry,pid),state:roomView(entry,pid)});
+          return json(res,200,{ok:true,code,token:secret,recoveryKey:ensureRecovery(entry,pid),playerId:pid,ticket:streamTicket(entry,pid),state:roomView(entry,pid)});
         }
         if(!pid||!game.byId(pid))return json(res,401,{ok:false,error:'参加情報を確認してください。'});
         budget('seat:'+secret,100,30000);
@@ -656,7 +669,6 @@ function createApp({tickMs=250,maxRooms=100,adminPassword=process.env.ADMIN_PASS
           broadcast(entry);
           return json(res,200,{ok:true,status:request.status,name:request.name});
         }
-        if(event==='bots'&&!entry.solo)throw Error('通常のオンライン部屋ではCPUを追加できません。');
         if(event==='chat'||event==='statement'){
           const previous=chatRates.get(secret)||0;
           if(Date.now()-previous<700)throw Error('連続投稿は少し間を空けてください。');
