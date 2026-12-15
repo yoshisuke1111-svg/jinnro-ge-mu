@@ -202,7 +202,7 @@
     prepareSolo(role='seer',n=8) {
       if(!this.isSolo()||this.phase!=='lobby')throw Error('ソロ練習用の操作です。');
       if(!ROLE_IDS.includes(role)&&role!==''&&role!=='lover')throw Error('不明な練習役職です。');
-      this.setBots(n-1,true);
+      this.setBots(n-1);
       const r=preset(n);
       if(role&&role!=='lover'&&!r[role]) {
         if(role==='mason'){r.mason=2;r.villager-=2;}else{r[role]=1;r.villager--;}
@@ -255,7 +255,7 @@
       deck=this.shuffled(deck);
       for(let pi=0;pi<this.players.length;pi++){const p=this.players[pi];
         if(roleOrder)p.role=roleOrder[pi];else if(!(pinned&&p.id===human.id))p.role=deck.pop();
-        p.alive=true;p.privateResults=[];p.lover=null;p.revengeTarget=null;p.revengeDone=false;p.auto=false;
+        p.alive=true;p.privateResults=[];p.lover=null;p.revengeTarget=null;p.revengeDone=false;p.auto=!p.connected;
         const personality=p.bot?(p.brain?.personality||this.makePersonality(p.id)):null;p.brain=personality?{personality}:{};p.deathAt=null;p.claimed=null;p.implantedFrom=null;
         p.levelerLevel=LEVELER.has(p.role)?1:0;p.cheaterExecutionHit=false;p.cheaterAttackHit=false;p.resetUsed=false;
       }
@@ -677,6 +677,7 @@
         if(next){this.host=next.id;this.system(`部屋主を${next.name}に引き継ぎました。`);}
       }
       if(this.phase==='ended')return;
+      for(const p of this.humans())if(!p.connected&&p.disconnectedAt!==null&&now-p.disconnectedAt>=15000&&!p.auto){p.auto=true;this.changed();}
       const bots=this.players.filter(p=>this.isBot(p));
       const speakingBots=bots.filter(p=>!p.silent);
       const botWolves=speakingBots.filter(p=>p.alive&&PACK.has(p.role));
