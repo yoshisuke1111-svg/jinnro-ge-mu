@@ -149,7 +149,7 @@ test('casual non-game question selects exactly one CPU responder',()=>{
   g.chat(human.id,'好きな食べ物って何？','public',g.phaseId);
   const msg=g.messages.at(-1);
   const intents=bots.map(p=>Bots.freeIntent(g.botView(p.id),msg,p));
-  assert.ok(intents.every(i=>i.kind==='casual'));
+  assert.ok(intents.every(i=>['personal_question','casual_question'].includes(i.kind)));
   const interested=bots.filter(p=>Bots.replyInterest(g.botView(p.id),p.brain,msg)>0);
   assert.equal(interested.length,1);
   const p=interested[0];
@@ -181,10 +181,11 @@ test('special-role comment is treated as game conversation',()=>{
 
 test('CPU reply message keeps the exact human message id',()=>{
   const {g,human,bots}=makeDiscussion();
-  g.chat(human.id,'おなかすいた','public',g.phaseId);
+  const named=bots[0];
+  g.chat(human.id,named.name+'、おなかすいた','public',g.phaseId);
   const source=g.messages.at(-1);
   const responder=bots.find(p=>Bots.replyInterest(g.botView(p.id),p.brain,source)>0);
-  assert.ok(responder);
+  assert.equal(responder?.id,named.id);
   responder.brain.replyMessageId=source.id;
   responder.brain.replyAt=0;
   g.botTalkAt=0;
@@ -340,16 +341,37 @@ test('CPU name pool includes kanji given names',()=>{
 });
 
 
-test('casual fallback reacts to the actual short message instead of generic evaluation',()=>{
+test('CPU does not force a weird reply into an unaddressed casual fragment',()=>{
+  const {g,human,bots}=makeDiscussion();
+  g.chat(human.id,'味噌カツ','public',g.phaseId);
+  const msg=g.messages.at(-1);
+  const interested=bots.filter(p=>Bots.replyInterest(g.botView(p.id),p.brain,msg)>0);
+  assert.equal(interested.length,0);
+});
+
+test('named CPU answers a casual fragment without echoing it as a strange question',()=>{
   const {g,human,bots}=makeDiscussion();
   const p=bots[0];
-  g.chat(human.id,'味噌カツ','public',g.phaseId);
+  g.chat(human.id,p.name+'、味噌カツ','public',g.phaseId);
   const msg=g.messages.at(-1);
   p.brain.replyMessageId=msg.id;
   const out=Bots.decide(g.botView(p.id),p.brain,'reply');
   assert.ok(out?.text);
-  assert.match(out.text,/味噌カツ|急に|なんで/);
-  assert.doesNotMatch(out.text,/大変|気になる話|材料|判断/);
+  assert.match(out.text,/うん|なるほど|そうなん/);
+  assert.doesNotMatch(out.text,/急に|なんで味噌カツ/);
+});
+
+test('greeting replies stay short instead of turning into game commentary',()=>{
+  const {g,human,bots}=makeDiscussion();
+  g.chat(human.id,'おはよう','public',g.phaseId);
+  const msg=g.messages.at(-1);
+  const p=bots.find(x=>Bots.replyInterest(g.botView(x.id),x.brain,msg)>0);
+  assert.ok(p);
+  p.brain.replyMessageId=msg.id;
+  const out=Bots.decide(g.botView(p.id),p.brain,'reply');
+  assert.ok(out?.text);
+  assert.match(out.text,/おは/);
+  assert.doesNotMatch(out.text,/投票|発言|公開情報|材料/);
 });
 
 test('cheater comment responds to the cheater topic',()=>{
