@@ -135,7 +135,8 @@
   async function directJoin(code){
     const name=$('name').value.trim();
     if(!name){toast('先にプレイヤー名を入力してください。',true);$('name').focus();return null;}
-    code=String(code||'').trim().toUpperCase();
+    code=String(code||'').normalize('NFKC').replace(/\s+/g,'').toUpperCase();
+    $('code').value=code;
     if(!code){toast('部屋コードを入力してください。',true);$('code').focus();return null;}
     const oldToken=storage('sessionStorage','getItem','ww3-'+code)||'';
     const recoveryKey=storage('localStorage','getItem','ww3-recovery-'+code)||'';
@@ -150,14 +151,7 @@
     e.preventDefault();
     void runButton($('join'),'参加中…',()=>directJoin($('code').value));
   });
-  $('code').addEventListener('input',()=>{
-    const el=$('code'),start=el.selectionStart,end=el.selectionEnd;
-    const next=el.value.normalize('NFKC').replace(/\s+/g,'').toUpperCase();
-    if(next!==el.value){
-      el.value=next;
-      try{el.setSelectionRange(start,end);}catch{}
-    }
-  });
+  // Normalize only when joining, not while an iOS/Japanese IME is composing.
   storage('sessionStorage','removeItem','ww-join-request');
   $('roomBrowser').hidden=true;
   $('name').addEventListener('keydown',e=>{if(e.key==='Enter'&&!$('code').value)$('practice').click();});
