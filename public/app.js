@@ -125,7 +125,7 @@
   $('name').value=storage('localStorage','getItem','ww3-name')||'';
   const urlRoom=new URLSearchParams(location.search).get('room')||'';$('code').value=urlRoom.toUpperCase();
   if(offline){
-    $('onlineEntry').hidden=true;$('roomBrowser').hidden=true;$('connection').textContent='ソロ・通信なし';
+    $('onlineEntry').hidden=true;$('roomBrowser').hidden=true;$('connection').textContent='ソロ・通信なし';$('practiceDetails').open=true;$('entryNote').hidden=false;
     $('entryNote').textContent='このファイルはソロ専用です。外部通信はありません。再読み込みすると対戦は最初からになります。';
     $('copy').hidden=true;
   }
@@ -143,7 +143,7 @@
     const res=await call('join',{name,code,token:oldToken,recoveryKey});
     if(res){
       enter(res);
-      if(res.rejoined)toast('自分の席へ復帰しました。CPU代行を終了しました。');
+      if(res.rejoined)toast('自分の席へ復帰しました。');
     }
     return res;
   }
@@ -154,7 +154,6 @@
   // Normalize only when joining, not while an iOS/Japanese IME is composing.
   storage('sessionStorage','removeItem','ww-join-request');
   $('roomBrowser').hidden=true;
-  $('name').addEventListener('keydown',e=>{if(e.key==='Enter'&&!$('code').value)$('practice').click();});
   function inviteUrl(){const url=new URL(location.href);if(state?.code)url.search='?room='+encodeURIComponent(state.code);return url.toString();}
   $('copy').onclick=async()=>{const url=inviteUrl();try{await navigator.clipboard.writeText(url);toast('招待URLをコピーしました。');}catch{window.prompt('この招待URLをコピーしてください。',url);}};
   if(navigator.share)$('shareInvite').hidden=false;
@@ -169,7 +168,7 @@
   document.querySelectorAll('[data-mobile-view]').forEach(b=>b.addEventListener('click',()=>setMobileView(b.dataset.mobileView)));
   setMobileView('board');
   $('leave').onclick=()=>{
-    if(state&&!['lobby','ended'].includes(state.phase)&&!confirm(offline?'練習を終了しますか？':'退出しますか？切断後はCPUが代行します。'))return;
+    if(state&&!['lobby','ended'].includes(state.phase)&&!confirm(offline?'練習を終了しますか？':'退出しますか？席は残ります。'))return;
     transport.stop();if(offline){state=null;$('room').hidden=true;$('entrance').hidden=false;$('roomBrowser').hidden=true;}else location.assign(location.pathname);
   };
   $('motionToggle').onclick=()=>{
@@ -179,10 +178,9 @@
   $('helpOpen').onclick=()=>$('helpDialog').showModal();$('helpClose').onclick=()=>$('helpDialog').close();
   for(const id of ['helpDialog','tarotDialog'])$(id).addEventListener('click',e=>{if(e.target===$(id))$(id).close();});
   $('helpContent').innerHTML=`
-    <p class="help-intro">人間1人からCPU込み4〜30人で遊べます。オンライン部屋にもCPUを追加できます。盤面では発言を吹き出し、疑い・判定・投票を矢印で表示します。</p>
+    <p class="help-intro">オンライン対戦は4〜30人です。</p>
     <div class="rules-note"><strong>盤面の矢印</strong><br>「怪しい」「白寄り」「質問」は全員が使えます。占い・霊媒の判定矢印も全員が出せるため、騙りも可能です。矢印はあくまで発言者の主張です。投票先は投票中には他人へ公開せず、結果発表時に濃い矢印で一斉表示します。</div>
     <div class="rules-note"><strong>秘密カード</strong><br>役職・占い結果・霊媒結果は本人だけにカードで表示されます。カードはタップでめくれ、放置時も自動で確認して閉じます。必要なら「自分」画面から役職カードを再確認できます。</div>
-    <div class="rules-note"><strong>CPU</strong><br>CPUは公開情報と自分の能力結果だけを使います。性格ごとに口調・発言量・慎重さ・反応速度・疑い方が異なり、質問、白寄り評価、直接返信も行います。</div>
     <div class="help-roles">${ROLE_IDS.map(k=>`<article class="role-help"><h3>${esc(ROLES[k].icon)} ${esc(ROLES[k].name)}<small>${teams[ROLES[k].team]}</small></h3><p>${esc(ROLES[k].text)}</p><p class="win">勝利：${esc(ROLES[k].win)}</p></article>`).join('')}<article class="role-help"><h3>♡ 恋人<small>追加状態・第三陣営</small></h3><p>${esc(LOVER.text)}</p></article></div>`;
 
   function markDirty(){settingsDirty=true;$('dirtyHint').textContent='未保存の変更があります';updateSum();if(state)$('start').disabled=false;}
@@ -194,7 +192,6 @@
   async function saveDraft(){const res=await call('config',draft());if(!res)return false;settingsDirty=false;settingsVersion=-1;$('dirtyHint').textContent='保存しました';if(state)renderSettings(state);return true;}
   $('saveSettings').onclick=saveDraft;$('start').onclick=async()=>{if(settingsDirty&&!(await saveDraft()))return;await call('start');};
   $('fillVillagers').onclick=()=>{const other=ROLE_IDS.filter(k=>k!=='villager').reduce((a,k)=>a+(Number($('count-'+k).value)||0),0);$('count-villager').value=Math.max(0,state.players.length-other);markDirty();};
-  $('setBots').onclick=async()=>{await runButton($('setBots'),'変更中…',()=>call('bots',{count:Number($('cpuCount').value)}));};
   document.querySelectorAll('[data-preset]').forEach(b=>b.onclick=async()=>{const kind=b.dataset.preset;settingsDirty=false;settingsVersion=-1;await call('preset',{kind});});
   $('soloRole').onchange=async()=>{settingsDirty=false;settingsVersion=-1;const role=$('soloRole').value;const n=Math.max(role==='lover'?6:4,state.players.length);const res=await call('solo',{role,count:n});if(res)toast('練習役職に合わせた基本配役に変更しました。');};
   $('shortTimes').onclick=()=>{$('time-discussion').value=20;$('time-night').value=10;$('time-other').value=8;$('time-vote').value=10;markDirty();};
@@ -216,22 +213,21 @@
 
   function renderSettings(s){
     $('hostControls').hidden=!s.host;$('guestControls').hidden=s.host;
-    const human=s.players.filter(p=>!p.bot).length,cpu=s.players.filter(p=>p.bot).length;
-    $('playerSummary').textContent=`人間 ${human} ＋ CPU ${cpu}`;
+    const human=s.players.filter(p=>!p.bot).length,silent=s.players.filter(p=>p.silent).length;
+    $('playerSummary').textContent=s.solo?`あなた＋無言参加者 ${silent}人`:`参加者 ${human}人`;
     $('guestConfig').textContent=ROLE_IDS.filter(k=>s.config.roles[k]).map(k=>`${ROLES[k].name} ${s.config.roles[k]}`).join(' / ');
-    $('cpuCount').max=Math.max(0,30-human);
     if(!settingsDirty&&settingsVersion!==s.configVersion){
       for(const k of ROLE_IDS)$('count-'+k).value=s.config.roles[k];
       for(const k of ['discussion','night','other','vote'])$('time-'+k).value=s.config.times[k];
       $('lovers').checked=s.config.lovers;$('firstNightSafe').checked=s.config.firstNightSafe;
-      $('soloRole').value=s.config.testRole||'';$('cpuCount').value=cpu;
+      $('soloRole').value=s.config.testRole||'';
       $('dirtyHint').textContent='保存済み';settingsVersion=s.configVersion;
     }
     $('soloRoleLabel').hidden=!s.solo;$('configErrors').textContent=s.validation.join('\n');
     $('start').disabled=!settingsDirty&&s.validation.length>0;updateSum();
   }
   function playerHtml(p,s){
-    const sub=[p.bot?'CPU':'HUMAN',p.id===s.me.id?'あなた':'',p.host?'部屋主':'',!p.connected&&!p.bot?'切断中':'',p.auto?'代行中':'',!p.alive?'幽霊':''].filter(Boolean).join(' · '),index=s.players.findIndex(t=>t.id===p.id)%5;
+    const sub=[p.silent?'無言参加者':p.bot?'自動参加者':'',p.id===s.me.id?'あなた':'',p.host?'部屋主':'',!p.connected&&!p.bot?'切断中':'',p.auto?'代行中':'',!p.alive?'幽霊':''].filter(Boolean).join(' · '),index=s.players.findIndex(t=>t.id===p.id)%5;
     const role=p.role?`<div class="player-sub">${esc(ROLES[p.role]?.name||p.role)}${p.lover?' ♡':''}${p.won?' <span class="win-mark">WIN</span>':''}</div>`:'';
     return `<div class="player-row ${p.id===s.me.id?'me':''} ${p.alive?'':'dead'}"><span class="avatar v${index}" aria-hidden="true">${esc([...p.name][0])}</span><div class="player-meta"><div class="player-name">${esc(p.name)}</div><div class="player-sub">${esc(sub)}</div>${role}</div></div>`;
   }
@@ -254,7 +250,7 @@
     return bits;
   }
   function renderIdentity(s){
-    const r=ROLES[s.me.role];$('aliveStatus').textContent=s.me.auto?'CPU代行中':s.me.alive?'生存':'幽霊';
+    const r=ROLES[s.me.role];$('aliveStatus').textContent=s.me.auto?'自動処理中':s.me.alive?'生存':'幽霊';
     if(s.phase==='ended'&&r){$('myRole').textContent=r.name;$('roleSymbol').textContent=r.icon;$('myRoleTeam').textContent=s.me.lover?'恋人陣営':teams[r.team];$('roleText').textContent=r.text;$('allies').textContent=roleSecrets(s).join('\n');}
     else{$('myRole').textContent='役職カードを見る';$('roleSymbol').textContent='☾';$('myRoleTeam').textContent='ゆっくり確認できます';$('roleText').textContent='役職は常時表示しません。必要な時だけカードを開けます。';$('allies').textContent='';}
   }
@@ -308,7 +304,7 @@
     const a=$('actions');a.innerHTML='';const text=(tag,value,cls)=>{const e=document.createElement(tag);e.textContent=value;if(cls)e.className=cls;a.append(e);};
     if(s.phase==='ended'){text('h2','対戦終了');text('p','全員の役職が公開されています。','caption');return;}
     if(!s.me.alive){text('h2','幽霊として観戦中');text('p','盤面と幽霊チャットで最後まで見られます。','caption ghost-notice');return;}
-    if(s.me.auto){text('h2','CPUが代行しています');text('p','再接続すると操作を取り戻せます。','caption');return;}
+    if(s.me.auto){text('h2','自動処理中');text('p','次のフェーズで操作が戻ります。','caption');return;}
     if(s.phase==='reveal'){text('h2','役職カード');text('p','カードは自動表示されます。見逃した場合は上の「役職カードを見る」から再確認できます。','caption');return;}
     if(s.phase==='discussion'){text('h2','話し合い');text('p','盤面の相手をタップすると、疑い・白寄り・質問・判定主張を矢印で出せます。','caption');return;}
     if(['dawn','execution'].includes(s.phase)){text('h2',s.phase==='dawn'?'朝の発表':'投票結果');text('p','中央のナレーションと盤面を確認してください。','caption');return;}

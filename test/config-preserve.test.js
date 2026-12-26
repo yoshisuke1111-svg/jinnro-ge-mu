@@ -18,7 +18,7 @@ async function approvedJoin(base,made,name){
   return api(base,'join',{name,code:made.code,requestId:requested.json.requestId,approvalToken:status.json.approvalToken},made.code,'');
 }
 
-test('normal online rooms allow CPU additions without rewriting the role configuration',async()=>{
+test('normal online rooms reject CPU additions without rewriting the role configuration',async()=>{
   const app=createApp({tickMs:1000000,adminPassword:'x'});
   await new Promise(resolve=>app.server.listen(0,'127.0.0.1',resolve));
   const base='http://127.0.0.1:'+app.server.address().port;
@@ -28,8 +28,9 @@ test('normal online rooms allow CPU additions without rewriting the role configu
     const before=JSON.parse(JSON.stringify(app.rooms.get(made.json.code).game.config.roles));
 
     const changed=await api(base,'bots',{count:6},made.json.code,made.json.token);
-    assert.equal(changed.res.status,200,JSON.stringify(changed.json));
-    assert.equal(app.rooms.get(made.json.code).game.players.filter(p=>p.bot).length,6);
+    assert.equal(changed.res.status,400,JSON.stringify(changed.json));
+    assert.match(changed.json.error,/CPUを追加できません/);
+    assert.equal(app.rooms.get(made.json.code).game.players.filter(p=>p.bot).length,0);
     assert.deepEqual(app.rooms.get(made.json.code).game.config.roles,before);
   }finally{await app.close();}
 });
@@ -51,11 +52,14 @@ test('an approved new human joining does not auto-add a villager',async()=>{
   }finally{await app.close();}
 });
 
-test('browser exposes classic CPU controls and direct room-code joining',()=>{
+test('browser removes CPU controls and preserves direct room-code joining',()=>{
   const source=fs.readFileSync(path.join(__dirname,'..','public','app.js'),'utf8');
   const html=fs.readFileSync(path.join(__dirname,'..','public','index.html'),'utf8');
-  assert.match(source,/\$\('setBots'\)\.onclick/);
-  assert.match(html,/id="cpuCount"/);
+  assert.doesNotMatch(source,/\$\('setBots'\)\.onclick/);
+  assert.doesNotMatch(html,/id="cpuCount"/);
+  assert.doesNotMatch(html,/class="start-guide"|class="intro-tags"|href="\/(?:chat|questions|meaning|talk)"/);
+  assert.match(html,/作成者 鈾/);
+  assert.match(source,/help-roles/);
   assert.match(html,/id="joinForm"/);
   assert.match(html,/id="code"/);
   assert.match(source,/directJoin/);

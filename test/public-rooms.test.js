@@ -65,7 +65,7 @@ test('same name reclaims its classic seat even without the recovery key',async()
   }finally{await app.close();}
 });
 
-test('solo practice has speaking rule-based CPUs again',async()=>{
+test('solo practice uses silent participants who act but never speak',async()=>{
   const app=createApp({tickMs:1000000,adminPassword:'x'});
   await new Promise(resolve=>app.server.listen(0,'127.0.0.1',resolve));
   const base='http://127.0.0.1:'+app.server.address().port;
@@ -75,29 +75,32 @@ test('solo practice has speaking rule-based CPUs again',async()=>{
     const g=app.rooms.get('SPEAK1').game;
     const cpus=g.players.filter(p=>p.bot);
     assert.equal(cpus.length,7);
-    assert.ok(cpus.every(p=>!p.silent));
+    assert.ok(cpus.every(p=>p.silent));
 
     g.start();
     g.startDiscussion();
     for(const p of cpus){p.brain.nextTalk=0;p.brain.actionAt=0;}
     g.botTalkAt=0;
     g.tick(Bots);
-    assert.ok(g.messages.some(m=>m.playerId&&g.byId(m.playerId)?.bot&&m.channel==='public'));
+    assert.ok(!g.messages.some(m=>m.playerId&&g.byId(m.playerId)?.silent));
+    g.startVote();
+    for(const participant of cpus)participant.brain.actionAt=0;
+    g.tick(Bots);
+    assert.ok(Object.keys(g.votes).some(id=>g.byId(id)?.silent));
+    const change=await api(base,'bots',{count:7},made.json.code,made.json.token);
+    assert.equal(change.res.status,400,JSON.stringify(change.json));
+    assert.ok(g.players.filter(p=>p.bot).every(p=>p.silent));
   }finally{await app.close();}
 });
 
-test('online room host can add and remove CPUs from the lobby',async()=>{
+test('online room host cannot add CPUs through the API',async()=>{
   const app=createApp({tickMs:1000000,adminPassword:'x'});
   await new Promise(resolve=>app.server.listen(0,'127.0.0.1',resolve));
   const base='http://127.0.0.1:'+app.server.address().port;
   try{
     const made=await api(base,'create',{name:'HOST',roomCode:'ONLINECPU'});
     const added=await api(base,'bots',{count:4},'ONLINECPU',made.json.token);
-    assert.equal(added.res.status,200,JSON.stringify(added.json));
-    assert.equal(app.rooms.get('ONLINECPU').game.players.filter(p=>p.bot).length,4);
-
-    const reduced=await api(base,'bots',{count:2},'ONLINECPU',made.json.token);
-    assert.equal(reduced.res.status,200,JSON.stringify(reduced.json));
-    assert.equal(app.rooms.get('ONLINECPU').game.players.filter(p=>p.bot).length,2);
+    assert.equal(added.res.status,400,JSON.stringify(added.json));
+    assert.equal(app.rooms.get('ONLINECPU').game.players.filter(p=>p.bot).length,0);
   }finally{await app.close();}
 });

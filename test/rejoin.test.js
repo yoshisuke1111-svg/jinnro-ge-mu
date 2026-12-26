@@ -101,7 +101,7 @@ test('a stale session token can still recover when the stable recovery key is va
   }finally{await app.close();}
 });
 
-test('online room host can add speaking CPUs again',async()=>{
+test('online room host cannot add CPU participants',async()=>{
   const app=createApp({tickMs:1000000,adminPassword:'x'});
   await new Promise(resolve=>app.server.listen(0,'127.0.0.1',resolve));
   const base='http://127.0.0.1:'+app.server.address().port;
@@ -110,16 +110,16 @@ test('online room host can add speaking CPUs again',async()=>{
     assert.equal(made.res.status,200,JSON.stringify(made.json));
 
     const changed=await api(base,'bots',{count:3},made.json.code,made.json.token);
-    assert.equal(changed.res.status,200,JSON.stringify(changed.json));
-
+    assert.equal(changed.res.status,400,JSON.stringify(changed.json));
     const g=app.rooms.get(made.json.code).game;
-    const cpus=g.players.filter(p=>p.bot);
-    assert.equal(cpus.length,3);
-    assert.ok(cpus.every(p=>p.silent===false));
+    assert.equal(g.players.filter(p=>p.bot).length,0);
+    const solo=await api(base,'solo',{role:'seer',count:4},made.json.code,made.json.token);
+    assert.equal(solo.res.status,400,JSON.stringify(solo.json));
+    assert.equal(g.players.length,1);
   }finally{await app.close();}
 });
 
-test('solo practice uses speaking CPUs instead of silent seats',async()=>{
+test('solo practice uses silent seats',async()=>{
   const app=createApp({tickMs:1000000,adminPassword:'x'});
   await new Promise(resolve=>app.server.listen(0,'127.0.0.1',resolve));
   const base='http://127.0.0.1:'+app.server.address().port;
@@ -128,18 +128,21 @@ test('solo practice uses speaking CPUs instead of silent seats',async()=>{
     assert.equal(made.res.status,200,JSON.stringify(made.json));
     const cpus=app.rooms.get(made.json.code).game.players.filter(p=>p.bot);
     assert.equal(cpus.length,7);
-    assert.ok(cpus.every(p=>p.silent===false));
+    assert.ok(cpus.every(p=>p.silent===true));
   }finally{await app.close();}
 });
 
-test('disconnected human becomes CPU-proxied after 15 seconds and exact-name rejoin takes control back',async()=>{
+test('disconnected human does not become CPU-proxied and exact-name rejoin keeps the seat',async()=>{
   const app=createApp({tickMs:1000000,adminPassword:'x'});
   await new Promise(resolve=>app.server.listen(0,'127.0.0.1',resolve));
   const base='http://127.0.0.1:'+app.server.address().port;
   try{
     const made=await api(base,'create',{name:'ウラン',roomCode:'PROXYBACK'});
     const entry=app.rooms.get(made.json.code),g=entry.game;
-    g.setBots(3);
+    for(let i=0;i<3;i++){
+      const joined=await api(base,'join',{name:'参加者'+i,code:made.json.code},made.json.code,'');
+      assert.equal(joined.res.status,200,JSON.stringify(joined.json));
+    }
     g.applyConfig({...g.config,roles:preset(4)});
     g.start();
 
@@ -147,7 +150,7 @@ test('disconnected human becomes CPU-proxied after 15 seconds and exact-name rej
     g.disconnect(p.id);
     p.disconnectedAt=g.now()-16000;
     g.tick(require('../shared/bots'));
-    assert.equal(p.auto,true);
+    assert.equal(p.auto,false);
 
     const rejoined=await api(base,'join',{name:'ウラン',code:made.json.code},made.json.code,'');
     assert.equal(rejoined.res.status,200,JSON.stringify(rejoined.json));

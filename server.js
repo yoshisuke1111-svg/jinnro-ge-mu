@@ -623,7 +623,7 @@ function createApp({tickMs=250,maxRooms=100,adminPassword=process.env.ADMIN_PASS
             const previous=entry.clients.get(pid);
             if(previous){send(previous,'replaced',{message:'同じ席を新しい画面で開いたため、接続を引き継ぎます。'});entry.clients.delete(pid);previous.end();}
             const existing=game.byId(pid);existing.auto=false;game.connect(pid);
-            if(game.phase!=='lobby')game.system(existing.name+'が対戦に復帰しました。CPU代行を終了します。');
+            if(game.phase!=='lobby')game.system(existing.name+'が対戦に復帰しました。');
             broadcast(entry);
             return json(res,200,{ok:true,code,token:secret,recoveryKey:ensureRecovery(entry,pid),playerId:pid,ticket:streamTicket(entry,pid),state:roomView(entry,pid),rejoined:true});
           }
@@ -637,7 +637,7 @@ function createApp({tickMs=250,maxRooms=100,adminPassword=process.env.ADMIN_PASS
               const previous=entry.clients.get(pid);
               if(previous){send(previous,'replaced',{message:'同じ名前で参加し直したため、この接続を新しい画面へ引き継ぎます。'});entry.clients.delete(pid);previous.end();}
               existing.auto=false;game.connect(pid);
-              if(game.phase!=='lobby')game.system(existing.name+'が対戦に復帰しました。CPU代行を終了します。');
+              if(game.phase!=='lobby')game.system(existing.name+'が対戦に復帰しました。');
               broadcast(entry);
               return json(res,200,{ok:true,code,token:secret,recoveryKey:ensureRecovery(entry,pid),playerId:pid,ticket:streamTicket(entry,pid),state:roomView(entry,pid),rejoined:true});
             }
@@ -645,7 +645,7 @@ function createApp({tickMs=250,maxRooms=100,adminPassword=process.env.ADMIN_PASS
             if(entry.solo||entry.cpuWatch)throw Error('この部屋には新規参加できません。');
             pid=crypto.randomUUID();secret=token();game.addPlayer({id:pid,name:requestedName});entry.sessions.set(secret,pid);
             ensureRecovery(entry,pid);
-            // CPU人数と配役は別設定。人間が増えても配役は勝手に変えない。
+            // 参加人数が変わっても配役を勝手に変更しない。
             game.configVersion++;game.system(`${game.name(pid)}が参加しました。`);
           }
           game.connect(pid);broadcast(entry);
@@ -669,6 +669,8 @@ function createApp({tickMs=250,maxRooms=100,adminPassword=process.env.ADMIN_PASS
           broadcast(entry);
           return json(res,200,{ok:true,status:request.status,name:request.name});
         }
+        if(event==='bots')throw Error('オンライン部屋ではCPUを追加できません。');
+        if(event==='solo'&&!entry.solo)throw Error('一人練習専用の操作です。');
         if(event==='chat'||event==='statement'){
           const previous=chatRates.get(secret)||0;
           if(Date.now()-previous<700)throw Error('連続投稿は少し間を空けてください。');
