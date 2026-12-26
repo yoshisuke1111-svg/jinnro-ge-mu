@@ -83,3 +83,13 @@ test('reply metadata alone is not labeled as an arrow',()=>{
   assert.match(app,/\['accuse','trust','question','report','claim'\]\.includes\(m\.meta\?\.kind\)/);
   assert.doesNotMatch(app,/\$\{m\.meta\?' · 矢印':''\}/);
 });
+
+
+test('room-code input fills its mobile grid instead of retaining the old zero-width flex rule',()=>{
+  const html=fs.readFileSync(path.join(__dirname,'..','public','index.html'),'utf8');
+  const app=fs.readFileSync(path.join(__dirname,'..','public','app.js'),'utf8');
+  assert.match(html,/\.entry-card #joinForm #code\s*\{[^}]*width:100%;min-width:0;max-width:100%/);
+  assert.match(html,/@media\(max-width:700px\)\s*\{\s*\.entry-card #joinForm\{grid-template-columns:minmax\(0,1fr\)\}/);
+  assert.match(html,/<label for="code"/);
+  assert.doesNotMatch(app,/\$\('code'\)\.addEventListener\('input'/);
+});
