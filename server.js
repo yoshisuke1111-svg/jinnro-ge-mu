@@ -11,6 +11,7 @@ const {Game,preset,ROLES,ROLE_IDS,WOLF,validName}=require('./shared/rules');
 const Bots=require('./shared/bots');
 const {createAiCpu}=require('./ai-cpu');
 const Training=require('./training-data');
+const {sieveStorage}=require('./sieve-storage');
 const {createConversationLab}=require('./conversation-lab');
 const {createCasualChat}=require('./casual-chat');
 const {createMeaningAi}=require('./meaning-ai');
@@ -291,6 +292,7 @@ function createApp({tickMs=250,maxRooms=100,adminPassword=process.env.ADMIN_PASS
     let url;try{url=new URL(req.url,'http://localhost');}catch{return json(res,400,{ok:false,error:'Invalid URL'});}
     const ip=req.socket.remoteAddress||'local'; // Do not trust arbitrary X-Forwarded-For headers.
     try{
+      if(url.pathname==='/internal/sieve-progress')return await sieveStorage(req,res,json,readBody);
       if(req.method==='GET'&&url.pathname==='/health')return json(res,200,{ok:true,version:VERSION,uptimeMs:Date.now()-startedReal,rooms:rooms.size});
       if(req.method==='GET'&&url.pathname==='/rooms'){
         return json(res,200,{ok:true,rooms:publicRoomList(),now:Date.now()});
