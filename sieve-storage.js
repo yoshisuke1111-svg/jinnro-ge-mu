@@ -32,11 +32,59 @@ function validateWide(d){
 }
 const decode=row=>row?{revision:Number(row.revision),checkpoint:JSON.parse(row.checkpoint),updatedAt:Number(row.updated_at)}:{revision:0,checkpoint:null,updatedAt:null};
 async function read(db,table,slot){return decode((await db.execute({sql:'SELECT revision,checkpoint,updated_at FROM '+table+' WHERE slot=?',args:[slot]})).rows[0]);}
+// Dedicated append-only attempts. Only one active or accepted attempt per interval.
+let teamReady;
+async function team(db,d){
+ if(!d||!/^[a-f0-9]{32}$/.test(d.bot))throw Error('bot');
+ if(!teamReady)teamReady=(async()=>{
+  await db.execute("CREATE TABLE IF NOT EXISTS sieve_team_v1(id INTEGER PRIMARY KEY, block INTEGER NOT NULL, bot TEXT NOT NULL, ticket TEXT NOT NULL UNIQUE, started INTEGER NOT NULL, until_ms INTEGER NOT NULL, state TEXT NOT NULL, units INTEGER DEFAULT 0, removed INTEGER DEFAULT 0, elapsed INTEGER DEFAULT 0, result TEXT)");
+  await db.execute("CREATE UNIQUE INDEX IF NOT EXISTS sieve_team_claim ON sieve_team_v1(block) WHERE state IN ('busy','ok')");
+  await db.execute("CREATE INDEX IF NOT EXISTS sieve_team_expiry ON sieve_team_v1(state,until_ms)");
+ })().catch(e=>{teamReady=null;throw e});
+ await teamReady;
+ const sql=async(sql,...args)=>(await db.execute({sql,args})).rows;
+ const now=Date.now(),bot=d.bot,maxBlock=Math.floor((400000000-332192807)/4096);
+ const active="state IN ('busy','ok')";
+ if(d.action==='claim'){
+  await sql("UPDATE sieve_team_v1 SET state='expired' WHERE state='busy' AND until_ms<=?",now);
+  const ticket=crypto.randomUUID();
+  // An unsuccessful attempt leaves a hole. Prefer it over the next fresh block.
+  const r=await sql(`WITH candidate AS (SELECT COALESCE(
+   (SELECT MIN(a.block) FROM sieve_team_v1 a WHERE a.state IN ('expired','bad','released')
+    AND NOT EXISTS(SELECT 1 FROM sieve_team_v1 b WHERE b.block=a.block AND b.${active})),
+   (SELECT COALESCE(MAX(block)+1,0) FROM sieve_team_v1)) AS n)
+   INSERT INTO sieve_team_v1(block,bot,ticket,started,until_ms,state)
+   SELECT n,?,?,?,?,'busy' FROM candidate WHERE n<=? AND (SELECT count(*) FROM sieve_team_v1 WHERE state='busy' AND bot=?)<2
+   RETURNING block,ticket`,bot,ticket,now,now+180000,maxBlock,bot);
+  return r.length?{block:Number(r[0].block),ticket}:{idle:true};
+ }
+ if(d.action==='finish'||d.action==='release'){
+  const state=d.action==='release'?'released':d.good?'ok':'bad';
+  const rows=await sql("UPDATE sieve_team_v1 SET state=?,units=?,removed=?,elapsed=max(1,?-started),result=? WHERE bot=? AND ticket=? AND block=? AND state='busy' AND until_ms>? RETURNING block",
+    state,state==='ok'?d.units:0,state==='ok'?d.hits.length:0,now,state==='ok'?JSON.stringify(d.hits):null,bot,d.ticket,d.block,now);
+  if(!rows.length)return {stale:true};
+  if(state==='released')return {released:true};
+  if(state==='bad')return {mismatch:true};
+ }
+ if(d.action==='read'){
+  const rows=await sql("SELECT result FROM sieve_team_v1 WHERE block=? AND state='ok'",d.block);
+  return rows.length?{hits:JSON.parse(rows[0].result)}:{missing:true};
+ }
+ const all=(await sql("SELECT count(*) AS blocks,coalesce(sum(units),0) AS units,coalesce(sum(removed),0) AS removed,max(block) AS top FROM sieve_team_v1 WHERE state='ok'"))[0];
+ const bots=await sql(`SELECT substr(bot,1,8) AS label, bot=? AS mine,sum(units) AS units,sum(removed) AS removed,sum(state='ok') AS good,sum(state='bad') AS bad,sum(CASE WHEN state='ok' THEN elapsed ELSE 0 END) AS ms FROM sieve_team_v1 WHERE state IN ('ok','bad') GROUP BY bot ORDER BY mine DESC,units DESC LIMIT 12`,bot);
+ const live=await sql("SELECT count(distinct bot) AS n FROM sieve_team_v1 WHERE state='busy' AND until_ms>?",now);
+ return {all,bots,live:live[0].n};
+}
+
 async function sieveStorage(req,res,json,readBody){
   const a=Buffer.from(String(req.headers['x-sieve-storage-token']||'')),b=Buffer.from(process.env.SIEVE_STORAGE_TOKEN||'');
   if(!b.length||a.length!==b.length||!crypto.timingSafeEqual(a,b))return json(res,401,{error:'unauthorized'});
   if(!['GET','POST'].includes(req.method))return json(res,405,{error:'method not allowed'});
   const mode=req.headers['x-sieve-storage-mode']||'legacy';
+  if(mode==='team'&&req.method==='POST'){
+    try{return json(res,200,await team(await client(),await readBody(req)));}
+    catch{return json(res,503,{error:'team storage unavailable'});}
+  }
   if(!['legacy','normal','mersenne'].includes(mode))return json(res,400,{error:'invalid mode'});
   const table=mode==='legacy'?'sieve_progress_v1':'sieve_progress_v2',slot=mode==='mersenne'?2:1;
   let input;
