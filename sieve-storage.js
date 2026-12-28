@@ -33,10 +33,53 @@ function validateWide(d){
 const decode=row=>row?{revision:Number(row.revision),checkpoint:JSON.parse(row.checkpoint),updatedAt:Number(row.updated_at)}:{revision:0,checkpoint:null,updatedAt:null};
 async function read(db,table,slot){return decode((await db.execute({sql:'SELECT revision,checkpoint,updated_at FROM '+table+' WHERE slot=?',args:[slot]})).rows[0]);}
 // Dedicated append-only attempts. Only one active or accepted attempt per interval.
+// Full runs are long-lived, independent assignments. A report is not a verified proof.
+async function fullQueue(sql,d,now,bot){
+ const ttl=7*86400000;
+ const summary=async()=>{
+  const counts=(await sql("SELECT count(*) AS reports,coalesce(sum(outcome='pass'),0) AS flagged FROM sieve_ll_v1 WHERE outcome IS NOT NULL"))[0];
+  const active=await sql("SELECT p,until_ms,work,ticket FROM sieve_ll_v1 WHERE bot=? AND until_ms>? AND outcome IS NULL",bot,now);
+  const running=(await sql("SELECT count(*) AS n FROM sieve_ll_v1 WHERE until_ms>? AND outcome IS NULL",now))[0].n;
+  const recent=await sql("SELECT p,outcome,residue,method FROM sieve_ll_v1 WHERE outcome IS NOT NULL ORDER BY (outcome='pass') DESC,until_ms DESC LIMIT 8");
+  return {counts,running,recent,job:active[0]||null};
+ };
+ if(d.action==='llclaim'){
+  await sql("UPDATE sieve_ll_v1 SET bot=NULL,ticket=NULL,work=0 WHERE outcome IS NULL AND bot IS NOT NULL AND until_ms<=?",now);
+  const take=()=>sql(`UPDATE OR IGNORE sieve_ll_v1 SET bot=?,ticket=?,until_ms=?,work=0
+    WHERE p=(SELECT min(p) FROM sieve_ll_v1 WHERE bot IS NULL AND outcome IS NULL)
+    AND bot IS NULL AND outcome IS NULL RETURNING p`,bot,crypto.randomUUID(),now+ttl);
+  if(!(await sql("SELECT p FROM sieve_ll_v1 WHERE bot=? AND outcome IS NULL",bot)).length && !(await take()).length){
+   // Existing verified blocks can be used without migrating or rewriting them.
+   const rows=await sql("SELECT block,result FROM sieve_team_v1 t WHERE state='ok' AND NOT EXISTS(SELECT 1 FROM sieve_ll_v1 q WHERE q.block=t.block) ORDER BY block LIMIT 1");
+   if(rows.length){
+    const {block,result}=rows[0],low=332192807+4096*block,high=Math.min(400000000,low+4095);
+    const excluded=new Set(JSON.parse(result).map(x=>x[0])),mark=new Uint8Array(high-low+1);
+    for(let f=2;f*f<=high;f++)for(let i=(f-low%f)%f;i<mark.length;i+=f)mark[i]=1;
+    const values=[];
+    for(let i=0;i<mark.length;i++)if(!mark[i]&&!excluded.has(low+i))values.push(low+i);
+    if(values.length)await sql('INSERT OR IGNORE INTO sieve_ll_v1(p,block) VALUES '+values.map(()=>'(?,?)').join(','),...values.flatMap(p=>[p,block]));
+    await take();
+   }
+  }
+ }else if(d.action!=='llstats'){
+  const where=' WHERE p=? AND ticket=? AND bot=? AND outcome IS NULL AND until_ms>? RETURNING p';
+  const args=[d.p,d.ticket,bot,now];
+  let rows;
+  if(d.action==='llrelease')rows=await sql('UPDATE sieve_ll_v1 SET bot=NULL,ticket=NULL,until_ms=0,work=0'+where,...args);
+  else if(d.action==='llbeat')rows=await sql('UPDATE sieve_ll_v1 SET until_ms=?,work=max(work,?)'+where,now+ttl,d.work,...args);
+  else if(d.action==='llreport')rows=await sql('UPDATE sieve_ll_v1 SET outcome=?,method=?,residue=?,until_ms=?,ticket=NULL'+where,d.outcome,d.method,d.residue,now,...args);
+  if(!rows?.length)return {stale:true};
+ }
+ return summary();
+}
+
 let teamReady;
 async function team(db,d){
  if(!d||!/^[a-f0-9]{32}$/.test(d.bot))throw Error('bot');
  if(!teamReady)teamReady=(async()=>{
+  await db.execute("CREATE TABLE IF NOT EXISTS sieve_ll_v1(p INTEGER PRIMARY KEY, block INTEGER NOT NULL, bot TEXT, ticket TEXT, until_ms INTEGER DEFAULT 0,work INTEGER DEFAULT 0, outcome TEXT, method TEXT, residue TEXT)");
+  await db.execute("CREATE INDEX IF NOT EXISTS sieve_ll_block ON sieve_ll_v1(block)");
+  await db.execute("CREATE UNIQUE INDEX IF NOT EXISTS sieve_ll_bot ON sieve_ll_v1(bot) WHERE outcome IS NULL AND bot IS NOT NULL");
   await db.execute("CREATE TABLE IF NOT EXISTS sieve_team_v1(id INTEGER PRIMARY KEY, block INTEGER NOT NULL, bot TEXT NOT NULL, ticket TEXT NOT NULL UNIQUE, started INTEGER NOT NULL, until_ms INTEGER NOT NULL, state TEXT NOT NULL, units INTEGER DEFAULT 0, removed INTEGER DEFAULT 0, elapsed INTEGER DEFAULT 0, result TEXT)");
   await db.execute("CREATE UNIQUE INDEX IF NOT EXISTS sieve_team_claim ON sieve_team_v1(block) WHERE state IN ('busy','ok')");
   await db.execute("CREATE INDEX IF NOT EXISTS sieve_team_expiry ON sieve_team_v1(state,until_ms)");
@@ -44,6 +87,7 @@ async function team(db,d){
  await teamReady;
  const sql=async(sql,...args)=>(await db.execute({sql,args})).rows;
  const now=Date.now(),bot=d.bot,maxBlock=Math.floor((400000000-332192807)/4096);
+ if(d.action.startsWith("ll"))return fullQueue(sql,d,now,bot);
  const active="state IN ('busy','ok')";
  if(d.action==='claim'){
   await sql("UPDATE sieve_team_v1 SET state='expired' WHERE state='busy' AND until_ms<=?",now);
