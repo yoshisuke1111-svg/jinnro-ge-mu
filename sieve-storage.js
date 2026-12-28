@@ -24,7 +24,9 @@ function validateWide(d){
   const rev=d.revision,p=d.checkpoint;
   if(!Number.isSafeInteger(rev)||rev<0||rev>=Number.MAX_SAFE_INTEGER||!p||typeof p!=='object')throw Error('invalid checkpoint');
   const {steps,center,span,speed,tests}=p;
-  if(!Number.isInteger(steps)||steps<0||steps>78498||!validBig(center)||!validBig(span)||BigInt(span)<100n||![1,5,20,100,1000,10000].includes(speed)||!Array.isArray(tests)||tests.length>100||tests.some(t=>!Array.isArray(t)||t.length!==2||!validBig(t[0])||!['prime','crossed','probable'].includes(t[1])))throw Error('invalid checkpoint');
+  const validCount=Number.isSafeInteger(steps)&&steps>=0 ||
+    typeof steps==='string' && /^(0|[1-9][0-9]{0,20})$/.test(steps) && BigInt(steps)<=10n**20n;
+  if(!validCount||!validBig(center)||!validBig(span)||BigInt(span)<100n||![1,5,20,100,1000,10000].includes(speed)||!Array.isArray(tests)||tests.length>100||tests.some(t=>!Array.isArray(t)||t.length!==2||!validBig(t[0])||!['prime','crossed','probable'].includes(t[1])))throw Error('invalid checkpoint');
   if(new Set(tests.map(t=>t[0])).size!==tests.length)throw Error('duplicate result');
   return {rev,checkpoint:{steps,center,span,speed,tests}};
 }
