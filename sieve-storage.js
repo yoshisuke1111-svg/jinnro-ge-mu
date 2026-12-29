@@ -258,7 +258,7 @@ async function dotPage(sql,now,page){
   const rows=await sql("SELECT block,units,result FROM sieve_team_v1 WHERE state='ok' AND block BETWEEN ? AND ? ORDER BY block",first,last);
   const marks=await sql("SELECT p,verdict FROM sieve_room_v1 WHERE verdict IN ('composite','prime') AND p BETWEEN ? AND ?",lowN(first),highN(last));
   const other=new Map(marks.map(m=>[m.p,m.verdict]));
-  const bits=Buffer.alloc(34*1024),gold=[];
+  const bits=Buffer.alloc(34*1024),gold=[],overflow={};
   if(rows.length){
    const lo=lowN(first),hi=highN(last),flags=new Uint8Array(hi-lo+1),small=new Uint8Array(Math.floor(Math.sqrt(hi))+1);
    for(let f=2;f<small.length;f++)if(!small[f]){
@@ -272,6 +272,9 @@ async function dotPage(sql,now,page){
      if(i<256){
       if(removed.has(p)||other.get(p)==='composite')bits[base+2+(i>>3)]|=1<<(i%8);
       if(other.get(p)==='prime')gold.push((row.block-first)*256+i);
+     }else{
+      const extra=overflow[row.block-first]??=[];
+      extra.push(other.get(p)==='prime'?1:removed.has(p)||other.get(p)==='composite'?2:0);
      }
      i++;
     }
@@ -279,7 +282,7 @@ async function dotPage(sql,now,page){
     bits.writeUInt16LE(Math.min(256,i),base);
    }
   }
-  return {pixels:bits.toString('base64'),gold,count:rows.length};
+  return {pixels:bits.toString('base64'),gold,overflow,count:rows.length};
  })();
  dotCache.delete(page);dotCache.set(page,{time:now,data});
  if(dotCache.size>32)dotCache.delete(dotCache.keys().next().value);
