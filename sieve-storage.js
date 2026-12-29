@@ -73,6 +73,32 @@ async function fullQueue(sql,d,now,bot){
  return summary();
 }
 
+// Map data contains only aggregate counts and short device labels. No tickets.
+let snapshot;
+async function atlas(sql,now,last){
+ if(snapshot && now-snapshot.time<5000)return snapshot.data;
+ const data=(async()=>{
+  const cells=Buffer.alloc((last+1)*2);
+  const blocks=await sql("SELECT block,units,removed FROM sieve_team_v1 WHERE state='ok'");
+  let units=0,removed=0;
+  for(const row of blocks){
+   cells.writeUInt16LE(1+Number(row.units)-Number(row.removed),row.block*2);
+   units+=Number(row.units);removed+=Number(row.removed);
+  }
+  const recent=await sql(`SELECT substr(bot,1,8) AS label,
+    sum(CASE WHEN state='ok' THEN units ELSE 0 END) AS count,
+    sum(state='ok') AS finished, sum(state='busy') AS leases,
+    min(CASE WHEN state='busy' THEN block END) AS block
+    FROM sieve_team_v1 WHERE (state='busy' AND until_ms>?) OR
+    (state='ok' AND started+elapsed>?) GROUP BY bot ORDER BY leases DESC,count DESC LIMIT 64`,now,now-60000);
+  const busy=await sql("SELECT block FROM sieve_team_v1 WHERE state='busy' AND until_ms>? LIMIT 256",now);
+  const long=await sql("SELECT substr(bot,1,8) AS label,p,work FROM sieve_ll_v1 WHERE outcome IS NULL AND work>0 AND until_ms>? LIMIT 32",now+7*86400000-90000);
+  return {cells:cells.toString('base64'),units,removed,blocks:blocks.length,recent,busy:busy.map(x=>x.block),long};
+ })();
+ snapshot={time:now,data};
+ try{return await data;}catch(e){if(snapshot?.data===data)snapshot=null;throw e;}
+}
+
 let teamReady;
 async function team(db,d){
  if(!d||!/^[a-f0-9]{32}$/.test(d.bot))throw Error('bot');
@@ -87,6 +113,7 @@ async function team(db,d){
  await teamReady;
  const sql=async(sql,...args)=>(await db.execute({sql,args})).rows;
  const now=Date.now(),bot=d.bot,maxBlock=Math.floor((400000000-332192807)/4096);
+ if(d.action==="atlas")return atlas(sql,now,maxBlock);
  if(d.action.startsWith("ll"))return fullQueue(sql,d,now,bot);
  const active="state IN ('busy','ok')";
  if(d.action==='claim'){
