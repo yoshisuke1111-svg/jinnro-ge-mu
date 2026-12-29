@@ -116,6 +116,39 @@ async function team(db,d){
  if(d.action==="atlas")return atlas(sql,now,maxBlock);
  if(d.action.startsWith("ll"))return fullQueue(sql,d,now,bot);
  const active="state IN ('busy','ok')";
+ if(d.action==='reserve'){
+  await sql("UPDATE sieve_team_v1 SET state='expired' WHERE state='busy' AND until_ms<=?",now);
+  const jobs=await sql(`WITH RECURSIVE seq(i) AS (VALUES(0) UNION ALL SELECT i+1 FROM seq WHERE i<11),
+   candidates(n) AS (
+    SELECT a.block FROM sieve_team_v1 a WHERE a.state IN ('expired','bad','released')
+    AND NOT EXISTS(SELECT 1 FROM sieve_team_v1 b WHERE b.block=a.block AND b.${active})
+    UNION SELECT (SELECT COALESCE(MAX(block)+1,0) FROM sieve_team_v1)+i FROM seq)
+   INSERT OR IGNORE INTO sieve_team_v1(block,bot,ticket,started,until_ms,state)
+   SELECT n,?,lower(hex(randomblob(18))),?,?,'busy' FROM candidates WHERE n<=? ORDER BY n
+   LIMIT (SELECT max(0,min(12,24-count(*))) FROM sieve_team_v1 WHERE state='busy' AND bot=?)
+   RETURNING block,ticket`,bot,now,now+180000,maxBlock,bot);
+  return {jobs:jobs.sort((a,b)=>a.block-b.block)};
+ }
+ if(d.action==='free'||d.action==='done'){
+  const items=d.items,free=d.action==='free';
+  if(!Array.isArray(items)||!items.length||items.length>(free?24:8))throw Error('batch');
+  const keys=items.map(()=>'?').join(','),args=[bot,...items.map(j=>j.ticket)];
+  if(free){
+   await sql(`UPDATE sieve_team_v1 SET state='released' WHERE bot=? AND ticket IN (${keys}) AND state='busy'`,...args);
+   return {released:true};
+  }
+  // Read the final state in the same transaction, including previously acknowledged retries.
+  const queries=items.map(j=>({
+   sql:"UPDATE sieve_team_v1 SET state=?,units=?,removed=?,elapsed=max(1,?-started),result=? WHERE bot=? AND ticket=? AND block=? AND state='busy' AND until_ms>?",
+   args:[j.good?'ok':'bad',j.good?j.units:0,j.good?j.hits.length:0,now,j.good?JSON.stringify(j.hits):null,bot,j.ticket,j.block,now]
+  }));
+  queries.push({sql:`SELECT ticket,block,state FROM sieve_team_v1 WHERE bot=? AND ticket IN (${keys})`,args});
+  const rows=(await db.batch(queries,'write')).at(-1).rows;
+  return {states:items.map(j=>{
+   const r=rows.find(r=>r.ticket===j.ticket&&Number(r.block)===j.block);
+   return r?.state==='ok'?'ok':r?.state==='bad'?'bad':'stale';
+  })};
+ }
  if(d.action==='claim'){
   await sql("UPDATE sieve_team_v1 SET state='expired' WHERE state='busy' AND until_ms<=?",now);
   const ticket=crypto.randomUUID();
