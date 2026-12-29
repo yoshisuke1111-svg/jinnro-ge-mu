@@ -254,6 +254,14 @@ async function team(db,d){
  const now=Date.now(),bot=d.bot,maxBlock=d.wide?wideLast:16554;
  const offset=d.wide?Math.floor((d.block||0)/pageSize)*pageSize:0;
  const pageLast=Math.min(maxBlock,offset+pageSize-1);
+ if(d.action==='tiles'){
+  const ids=d.blocks;
+  if(!Array.isArray(ids)||!ids.length||ids.length>16||ids.some(b=>!Number.isInteger(b)||b<0||b>wideLast))throw Error('tiles');
+  const rows=await sql("SELECT block,result FROM sieve_team_v1 WHERE state='ok' AND block IN ("+ids.map(()=>'?').join(',')+")",...ids);
+  const range=ids.map(()=>'(p BETWEEN ? AND ?)').join(' OR ');
+  const marks=await sql("SELECT p,verdict,factor FROM sieve_room_v1 WHERE verdict IN ('prime','composite') AND ("+range+")",...ids.flatMap(b=>[lowN(b),highN(b)]));
+  return {tiles:rows.map(r=>[r.block,JSON.parse(r.result)]),marks};
+ }
  if(d.action==="candidates")return candidates(sql,d,now,pageLast);
  if(d.action.startsWith("room"))return room(db,sql,d,now);
  if(d.action==='fleet'){
