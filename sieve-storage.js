@@ -99,10 +99,96 @@ async function atlas(sql,now,last){
  try{return await data;}catch(e){if(snapshot?.data===data)snapshot=null;throw e;}
 }
 
+// Room calculations are isolated from the legacy block and LL queues.
+const ROOM_LIMIT=16384, ROOM_RANGE=4096, ROOM_BLOCKS=262144, ROOM_PARTS=8;
+function primeExponent(p){if(p<2)return false;for(let d=2;d*d<=p;d++)if(p%d===0)return false;return true;}
+function roomProduct(p,r,slot){
+ const bits=BigInt(p),m=(1n<<bits)-1n,w=BigInt(Math.ceil(p/ROOM_PARTS)),shift=w*BigInt(slot);
+ const limb=(r>>shift)&((1n<<w)-1n);
+ return ((r*limb)<<shift)%m;
+}
+async function room(db,sql,d,now){
+ const {p,bot,kind='factor'}=d;
+ if(d.action==='roommarks'){
+  return {marks:(await sql("SELECT p,kind,verdict,factor FROM sieve_room_v1 WHERE p BETWEEN ? AND ? AND verdict IN ('prime','composite')",p,p+4095)).map(r=>({p:r.p,verdict:r.verdict,factor:r.factor}))};
+ }
+ if(!primeExponent(p))return {verdict:'composite',reason:'指数が合成数'};
+ if(kind==='square'&&p>ROOM_LIMIT)return {unsupported:true};
+ const definitive=(await sql("SELECT verdict,factor FROM sieve_room_v1 WHERE p=? AND kind<>? AND verdict<>'pending' LIMIT 1",p,kind))[0];
+ if(definitive&&d.action!=='roomleave')return {...definitive,p,kind,devices:0,checked:0,step:0,total:kind==='square'?p-2:ROOM_BLOCKS,jobs:[]};
+ const key=[p,kind],query=(q,...args)=>({sql:q,args});
+ const state=async()=>(await sql('SELECT * FROM sieve_room_v1 WHERE p=? AND kind=?',...key))[0];
+ if(d.action==='roomleave'){
+  await db.batch([query('DELETE FROM sieve_room_member_v1 WHERE p=? AND kind=? AND bot=?',...key,bot),query("UPDATE sieve_room_task_v1 SET bot=NULL,ticket=NULL,until_ms=0 WHERE p=? AND kind=? AND bot=? AND value IS NULL",...key,bot)],'write');
+  return {left:true};
+ }
+ await sql('INSERT OR IGNORE INTO sieve_room_v1(p,kind,step,r,verdict) VALUES(?,?,0,?,?)',...key,'4',p===2?'prime':'pending');
+ if(d.action!=='roomstat')await sql('INSERT INTO sieve_room_member_v1(p,kind,bot,seen) VALUES(?,?,?,?) ON CONFLICT(p,kind,bot) DO UPDATE SET seen=excluded.seen',...key,bot,now);
+ if(d.action==='roomdone'||d.action==='roomnext'){
+  const s=await state();
+  if(s.verdict==='pending'&&s.step===d.step){
+   const tasks=await sql('SELECT slot,ticket FROM sieve_room_task_v1 WHERE p=? AND kind=? AND step=? AND bot=? AND until_ms>? AND value IS NULL',...key,s.step,bot,now);
+   const accepted=d.items.filter(i=>tasks.some(t=>t.slot===i.slot&&t.ticket===i.ticket));
+   const updates=[];
+   for(const i of accepted){
+    let value;
+    if(kind==='factor'){
+     if(!i.good){updates.push(query('UPDATE sieve_room_task_v1 SET until_ms=0 WHERE p=? AND kind=? AND step=? AND slot=? AND ticket=? AND value IS NULL',...key,s.step,i.slot,i.ticket));continue;}
+     value=i.factor||'0';
+    }else{
+     const expected=roomProduct(p,BigInt('0x'+s.r),i.slot).toString(16);
+     if(expected!==i.value){updates.push(query('UPDATE sieve_room_task_v1 SET until_ms=0 WHERE p=? AND kind=? AND step=? AND slot=? AND ticket=? AND value IS NULL',...key,s.step,i.slot,i.ticket));continue;}
+     value=expected;
+    }
+    updates.push(query('UPDATE sieve_room_task_v1 SET value=? WHERE p=? AND kind=? AND step=? AND slot=? AND ticket=? AND value IS NULL',value,...key,s.step,i.slot,i.ticket));
+    if(kind==='factor'&&value!=='0')updates.push(query("UPDATE sieve_room_v1 SET verdict='composite',factor=? WHERE p=? AND kind=? AND verdict='pending'",value,...key));
+   }
+   if(updates.length)await db.batch(updates,'write');
+   if(kind==='square'){
+    const rows=await sql('SELECT value FROM sieve_room_task_v1 WHERE p=? AND kind=? AND step=? AND value IS NOT NULL',...key,s.step);
+    if(rows.length===ROOM_PARTS){
+     const m=(1n<<BigInt(p))-1n;
+     const r=(rows.reduce((a,x)=>a+BigInt('0x'+x.value),0n)-2n+m)%m,step=s.step+1;
+     await sql("UPDATE sieve_room_v1 SET step=?,r=?,verdict=? WHERE p=? AND kind=? AND step=? AND verdict='pending'",step,r.toString(16),step===p-2?(r===0n?'prime':'composite'):'pending',...key,s.step);
+     // Completed rounds are represented by the persisted residue and step.
+     await sql('DELETE FROM sieve_room_task_v1 WHERE p=? AND kind=? AND step<?',...key,step);
+    }
+   }
+  }
+ }
+ let s=await state(),jobs=[];
+ if((d.action==='roomclaim'||d.action==='roomnext')&&s.verdict==='pending'){
+  const max=kind==='square'?ROOM_PARTS:ROOM_BLOCKS;
+  const count=Math.max(1,Math.min(kind==='square'?ROOM_PARTS:16,d.size||1));
+  // Reuse expired slots first, and reserve new disjoint slots atomically.
+  const old=await sql('SELECT slot,ticket FROM sieve_room_task_v1 WHERE p=? AND kind=? AND step=? AND bot=? AND until_ms>? AND value IS NULL ORDER BY slot',...key,s.step,bot,now);
+  const rows=old.length?old:await sql(`WITH RECURSIVE seq(i) AS (VALUES(0) UNION ALL SELECT i+1 FROM seq WHERE i<15),
+  next(n) AS (SELECT COALESCE(MAX(slot)+1,0) FROM sieve_room_task_v1 WHERE p=? AND kind=? AND step=?),
+  candidates(slot) AS (SELECT slot FROM sieve_room_task_v1 WHERE p=? AND kind=? AND step=? AND value IS NULL AND until_ms<=?
+    UNION SELECT n+i FROM next,seq)
+  INSERT INTO sieve_room_task_v1(p,kind,step,slot,bot,ticket,until_ms)
+  SELECT ?,?,?,slot,?,lower(hex(randomblob(18))),? FROM candidates WHERE slot<? ORDER BY slot LIMIT ?
+  ON CONFLICT(p,kind,step,slot) DO UPDATE SET bot=excluded.bot,ticket=excluded.ticket,until_ms=excluded.until_ms
+  WHERE sieve_room_task_v1.value IS NULL AND sieve_room_task_v1.until_ms<=?
+  RETURNING slot,ticket`,...key,s.step,...key,s.step,now,...key,s.step,bot,now+120000,max,count,now);
+  jobs=rows.map(r=>({slot:Number(r.slot),ticket:r.ticket}));
+ }
+ const counts=(await sql('SELECT count(*) AS checked FROM sieve_room_task_v1 WHERE p=? AND kind=? AND step=? AND value IS NOT NULL'+(kind==='factor'?" AND value='0'":""),...key,s.step))[0];
+ const peers=await sql(`SELECT substr(m.bot,1,8) AS label,m.bot=? AS mine,
+ (SELECT count(*) FROM sieve_room_task_v1 t WHERE t.p=m.p AND t.kind=m.kind AND t.step=? AND t.bot=m.bot AND t.value IS NULL AND t.until_ms>?) AS active,
+ (SELECT count(*) FROM sieve_room_task_v1 t WHERE t.p=m.p AND t.kind=m.kind AND t.step=? AND t.bot=m.bot AND t.value IS NOT NULL) AS done
+ FROM sieve_room_member_v1 m WHERE m.p=? AND m.kind=? AND m.seen>? ORDER BY mine DESC,m.seen DESC LIMIT 16`,bot,s.step,now,s.step,...key,now-120000);
+ const devices=(await sql('SELECT count(*) AS n FROM sieve_room_member_v1 WHERE p=? AND kind=? AND seen>?',...key,now-120000))[0].n;
+ return {p,kind,step:s.step,verdict:s.verdict,factor:s.factor,checked:counts.checked,devices,peers,jobs,r:kind==='square'&&jobs.length?s.r:undefined,total:kind==='square'?p-2:ROOM_BLOCKS};
+}
+
 let teamReady;
 async function team(db,d){
  if(!d||!/^[a-f0-9]{32}$/.test(d.bot))throw Error('bot');
  if(!teamReady)teamReady=(async()=>{
+  await db.execute("CREATE TABLE IF NOT EXISTS sieve_room_v1(p INTEGER NOT NULL,kind TEXT NOT NULL,step INTEGER NOT NULL,r TEXT NOT NULL,verdict TEXT NOT NULL,factor TEXT,PRIMARY KEY(p,kind))");
+  await db.execute("CREATE TABLE IF NOT EXISTS sieve_room_task_v1(p INTEGER NOT NULL,kind TEXT NOT NULL,step INTEGER NOT NULL,slot INTEGER NOT NULL,bot TEXT,ticket TEXT,until_ms INTEGER NOT NULL DEFAULT 0,value TEXT,PRIMARY KEY(p,kind,step,slot))");
+  await db.execute("CREATE TABLE IF NOT EXISTS sieve_room_member_v1(p INTEGER NOT NULL,kind TEXT NOT NULL,bot TEXT NOT NULL,seen INTEGER NOT NULL,PRIMARY KEY(p,kind,bot))");
   await db.execute("CREATE TABLE IF NOT EXISTS sieve_fleet_v1(bot TEXT PRIMARY KEY, score INTEGER NOT NULL, lanes INTEGER NOT NULL, willing INTEGER NOT NULL, seen INTEGER NOT NULL)");
   await db.execute("CREATE TABLE IF NOT EXISTS sieve_ll_v1(p INTEGER PRIMARY KEY, block INTEGER NOT NULL, bot TEXT, ticket TEXT, until_ms INTEGER DEFAULT 0,work INTEGER DEFAULT 0, outcome TEXT, method TEXT, residue TEXT)");
   await db.execute("CREATE INDEX IF NOT EXISTS sieve_ll_block ON sieve_ll_v1(block)");
@@ -114,6 +200,7 @@ async function team(db,d){
  await teamReady;
  const sql=async(sql,...args)=>(await db.execute({sql,args})).rows;
  const now=Date.now(),bot=d.bot,maxBlock=Math.floor((400000000-332192807)/4096);
+ if(d.action.startsWith("room"))return room(db,sql,d,now);
  if(d.action==='fleet'){
   // A short presence lease is separate from the seven-day candidate reservation.
   const batch=await db.batch([
