@@ -50,7 +50,7 @@ async function fullQueue(sql,d,now,bot){
     AND bot IS NULL AND outcome IS NULL RETURNING p`,bot,crypto.randomUUID(),now+ttl);
   if(!(await sql("SELECT p FROM sieve_ll_v1 WHERE bot=? AND outcome IS NULL",bot)).length && !(await take()).length){
    // Existing verified blocks can be used without migrating or rewriting them.
-   const rows=await sql("SELECT block,result FROM sieve_team_v1 t WHERE state='ok' AND NOT EXISTS(SELECT 1 FROM sieve_ll_v1 q WHERE q.block=t.block) ORDER BY block LIMIT 1");
+   const rows=await sql("SELECT block,result FROM sieve_team_v1 t WHERE state='ok' AND t.block<16555 AND NOT EXISTS(SELECT 1 FROM sieve_ll_v1 q WHERE q.block=t.block) ORDER BY block LIMIT 1");
    if(rows.length){
     const {block,result}=rows[0],low=332192807+4096*block,high=Math.min(400000000,low+4095);
     const excluded=new Set(JSON.parse(result).map(x=>x[0])),mark=new Uint8Array(high-low+1);
@@ -74,15 +74,19 @@ async function fullQueue(sql,d,now,bot){
 }
 
 // Map data contains only aggregate counts and short device labels. No tickets.
+const pageSize=16640,wideLast=16555+Math.floor((60000000000-400000001)/4096);
+const lowN=b=>b<16555?332192807+4096*b:400000001+4096*(b-16555);
+const highN=b=>Math.min(b<16555?400000000:60000000000,lowN(b)+4095);
+const blockN=p=>p<=400000000?Math.floor((p-332192807)/4096):16555+Math.floor((p-400000001)/4096);
 let snapshot;
-async function atlas(sql,now,last){
- if(snapshot && now-snapshot.time<5000)return snapshot.data;
+async function atlas(sql,now,last,offset=0){
+ if(snapshot?.offset===offset && snapshot.last===last && now-snapshot.time<5000)return snapshot.data;
  const data=(async()=>{
-  const cells=Buffer.alloc((last+1)*2);
-  const blocks=await sql("SELECT block,units,removed FROM sieve_team_v1 WHERE state='ok'");
+  const cells=Buffer.alloc((last-offset+1)*2);
+  const blocks=await sql("SELECT block,units,removed FROM sieve_team_v1 WHERE state='ok' AND block BETWEEN ? AND ?",offset,last);
   let units=0,removed=0;
   for(const row of blocks){
-   cells.writeUInt16LE(1+Number(row.units)-Number(row.removed),row.block*2);
+   cells.writeUInt16LE(1+Number(row.units)-Number(row.removed),(row.block-offset)*2);
    units+=Number(row.units);removed+=Number(row.removed);
   }
   const recent=await sql(`SELECT substr(bot,1,8) AS label,
@@ -93,9 +97,9 @@ async function atlas(sql,now,last){
     (state='ok' AND started+elapsed>?) GROUP BY bot ORDER BY leases DESC,count DESC LIMIT 64`,now,now-60000);
   const busy=await sql("SELECT block FROM sieve_team_v1 WHERE state='busy' AND until_ms>? LIMIT 256",now);
   const long=await sql("SELECT substr(bot,1,8) AS label,p,work FROM sieve_ll_v1 WHERE outcome IS NULL AND work>0 AND until_ms>? LIMIT 32",now+7*86400000-90000);
-  return {cells:cells.toString('base64'),units,removed,blocks:blocks.length,recent,busy:busy.map(x=>x.block),long};
+  return {offset,last,cells:cells.toString('base64'),units,removed,blocks:blocks.length,recent,busy:busy.map(x=>x.block),long};
  })();
- snapshot={time:now,data};
+ snapshot={offset,last,time:now,data};
  try{return await data;}catch(e){if(snapshot?.data===data)snapshot=null;throw e;}
 }
 
@@ -184,17 +188,18 @@ async function room(db,sql,d,now){
 
 // Aggregate only verified blocks. Individual room proofs may overlap prior exclusions.
 async function candidates(sql,d,now,last){
- const start=332192807,end=400000000;
- const base=await atlas(sql,now,last),cells=Buffer.from(base.cells,'base64');
+ const offset=d.wide?Math.floor(d.block/pageSize)*pageSize:0;
+ const start=lowN(offset),end=highN(last);
+ const base=await atlas(sql,now,last,offset),cells=Buffer.from(base.cells,'base64');
  const marks=await sql("SELECT p,verdict FROM sieve_room_v1 WHERE p BETWEEN ? AND ? AND verdict IN ('prime','composite')",start,end);
  const byBlock=new Map(),gold=new Set();
  for(const {p,verdict} of marks){
-  const b=Math.floor((p-start)/4096);
+  const b=blockN(p);
   if(!byBlock.has(b))byBlock.set(b,new Set());
   byBlock.get(b).add(p);
   if(verdict==='prime')gold.add(p);
  }
- const count=b=>cells.readUInt16LE(2*b);
+ const count=b=>cells.readUInt16LE(2*(b-offset));
  const exclusions=new Map(),primes=[];
  const keys=[...byBlock.keys()];
  for(let i=0;i<keys.length;i+=64){
@@ -210,23 +215,23 @@ async function candidates(sql,d,now,last){
     if(gold.has(p))primes.push(p);
    }
    if(remaining<0)throw Error('invalid remaining count');
-   cells.writeUInt16LE(1+remaining,2*b);
+   cells.writeUInt16LE(1+remaining,2*(b-offset));
   }
  }
  let b=d.block;
- while(b>=0&&b<=last&&count(b)===1)b+=d.direction;
- if(b<0||b>last)return {end:true};
+ while(b>=offset&&b<=last&&count(b)===1)b+=d.direction;
+ if(b<offset||b>last)return {end:true,next:b};
  if(!count(b))return {missing:true};
  if(!exclusions.has(b)){
   const row=(await sql("SELECT result FROM sieve_team_v1 WHERE block=? AND state='ok'",b))[0];
   if(!row)return {missing:true};
   exclusions.set(b,new Set(JSON.parse(row.result).map(x=>x[0])));
  }
- const lo=start+4096*b,hi=Math.min(end,lo+4095),flags=new Uint8Array(hi-lo+1),blue=[];
+ const lo=lowN(b),hi=highN(b),flags=new Uint8Array(hi-lo+1),blue=[];
  for(let f=2;f*f<=hi;f++)for(let i=(f-lo%f)%f;i<flags.length;i+=f)flags[i]=1;
  for(let i=0;i<flags.length;i++)if(!flags[i]&&!exclusions.get(b).has(lo+i))blue.push(lo+i);
  if(blue.length!==count(b)-1)throw Error('candidate count mismatch');
- return {block:b,blue,primes:primes.sort((a,b)=>a-b),cells:cells.toString('base64'),verified:base.blocks};
+ return {offset,last,block:b,blue,primes:primes.sort((a,b)=>a-b),cells:cells.toString('base64'),verified:base.blocks};
 }
 
 let teamReady;
@@ -246,8 +251,10 @@ async function team(db,d){
  })().catch(e=>{teamReady=null;throw e});
  await teamReady;
  const sql=async(sql,...args)=>(await db.execute({sql,args})).rows;
- const now=Date.now(),bot=d.bot,maxBlock=Math.floor((400000000-332192807)/4096);
- if(d.action==="candidates")return candidates(sql,d,now,maxBlock);
+ const now=Date.now(),bot=d.bot,maxBlock=d.wide?wideLast:16554;
+ const offset=d.wide?Math.floor((d.block||0)/pageSize)*pageSize:0;
+ const pageLast=Math.min(maxBlock,offset+pageSize-1);
+ if(d.action==="candidates")return candidates(sql,d,now,pageLast);
  if(d.action.startsWith("room"))return room(db,sql,d,now);
  if(d.action==='fleet'){
   // A short presence lease is separate from the seven-day candidate reservation.
@@ -261,7 +268,7 @@ async function team(db,d){
   return {devices:fleet.length,screenBatch:Math.max(2,Math.min(12,Math.ceil(12*share*fleet.length))),
    long:eligible.slice(0,Math.ceil(fleet.length/2)).some(r=>r.bot===bot)||eligible.some(r=>r.bot===bot&&r.p!=null)};
  }
- if(d.action==="atlas")return atlas(sql,now,maxBlock);
+ if(d.action==="atlas")return atlas(sql,now,pageLast,offset);
  if(d.action.startsWith("ll"))return fullQueue(sql,d,now,bot);
  const active="state IN ('busy','ok')";
  if(d.action==='reserve'){
@@ -292,6 +299,7 @@ async function team(db,d){
   }));
   queries.push({sql:`SELECT ticket,block,state FROM sieve_team_v1 WHERE bot=? AND ticket IN (${keys})`,args});
   const rows=(await db.batch(queries,'write')).at(-1).rows;
+  snapshot=null;
   return {states:items.map(j=>{
    const r=rows.find(r=>r.ticket===j.ticket&&Number(r.block)===j.block);
    return r?.state==='ok'?'ok':r?.state==='bad'?'bad':'stale';
