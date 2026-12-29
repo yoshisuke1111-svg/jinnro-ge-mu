@@ -129,12 +129,14 @@ async function sieveStorage(req,res,json,readBody){
     try{return json(res,200,await team(await client(),await readBody(req)));}
     catch{return json(res,503,{error:'team storage unavailable'});}
   }
-  if(!['legacy','normal','mersenne'].includes(mode))return json(res,400,{error:'invalid mode'});
-  const table=mode==='legacy'?'sieve_progress_v1':'sieve_progress_v2',slot=mode==='mersenne'?2:1;
+  const privateSave=/^device-[a-f0-9]{64}$/.test(mode);
+  if(!privateSave&&!['legacy','normal','mersenne'].includes(mode))return json(res,400,{error:'invalid mode'});
+  const table=privateSave?'sieve_private_v1':mode==='legacy'?'sieve_progress_v1':'sieve_progress_v2',slot=privateSave?mode:mode==='mersenne'?2:1;
   let input;
   if(req.method==='POST'){try{input=(mode==='legacy'?validate:validateWide)(await readBody(req));}catch{return json(res,400,{error:'invalid checkpoint'});}}
   try{
     const db=await client();
+    if(privateSave)await db.execute('CREATE TABLE IF NOT EXISTS sieve_private_v1(slot TEXT PRIMARY KEY,revision INTEGER NOT NULL,checkpoint TEXT NOT NULL,updated_at INTEGER NOT NULL)');
     if(req.method==='GET')return json(res,200,await read(db,table,slot));
     const {rev,checkpoint}=input,now=Date.now(),value=JSON.stringify(checkpoint);
     const sql=rev===0?'INSERT INTO '+table+'(slot,revision,checkpoint,updated_at) VALUES(?,1,?,?) ON CONFLICT(slot) DO NOTHING RETURNING revision,checkpoint,updated_at':'UPDATE '+table+' SET revision=revision+1,checkpoint=?,updated_at=? WHERE slot=? AND revision=? RETURNING revision,checkpoint,updated_at';
