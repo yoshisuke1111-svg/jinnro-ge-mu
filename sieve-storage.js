@@ -182,6 +182,53 @@ async function room(db,sql,d,now){
  return {p,kind,step:s.step,verdict:s.verdict,factor:s.factor,checked:counts.checked,devices,peers,jobs,r:kind==='square'&&jobs.length?s.r:undefined,total:kind==='square'?p-2:ROOM_BLOCKS};
 }
 
+// Aggregate only verified blocks. Individual room proofs may overlap prior exclusions.
+async function candidates(sql,d,now,last){
+ const start=332192807,end=400000000;
+ const base=await atlas(sql,now,last),cells=Buffer.from(base.cells,'base64');
+ const marks=await sql("SELECT p,verdict FROM sieve_room_v1 WHERE p BETWEEN ? AND ? AND verdict IN ('prime','composite')",start,end);
+ const byBlock=new Map(),gold=new Set();
+ for(const {p,verdict} of marks){
+  const b=Math.floor((p-start)/4096);
+  if(!byBlock.has(b))byBlock.set(b,new Set());
+  byBlock.get(b).add(p);
+  if(verdict==='prime')gold.add(p);
+ }
+ const count=b=>cells.readUInt16LE(2*b);
+ const exclusions=new Map(),primes=[];
+ const keys=[...byBlock.keys()];
+ for(let i=0;i<keys.length;i+=64){
+  const ids=keys.slice(i,i+64);
+  const rows=await sql("SELECT block,result FROM sieve_team_v1 WHERE state='ok' AND block IN ("+ids.map(()=>'?').join(',')+")",...ids);
+  for(const row of rows){
+   const b=row.block,removed=new Set(JSON.parse(row.result).map(x=>x[0]));
+   exclusions.set(b,removed);
+   if(!count(b))continue;
+   let remaining=count(b)-1;
+   for(const p of byBlock.get(b))if(!removed.has(p)){
+    remaining--;removed.add(p);
+    if(gold.has(p))primes.push(p);
+   }
+   if(remaining<0)throw Error('invalid remaining count');
+   cells.writeUInt16LE(1+remaining,2*b);
+  }
+ }
+ let b=d.block;
+ while(b>=0&&b<=last&&count(b)===1)b+=d.direction;
+ if(b<0||b>last)return {end:true};
+ if(!count(b))return {missing:true};
+ if(!exclusions.has(b)){
+  const row=(await sql("SELECT result FROM sieve_team_v1 WHERE block=? AND state='ok'",b))[0];
+  if(!row)return {missing:true};
+  exclusions.set(b,new Set(JSON.parse(row.result).map(x=>x[0])));
+ }
+ const lo=start+4096*b,hi=Math.min(end,lo+4095),flags=new Uint8Array(hi-lo+1),blue=[];
+ for(let f=2;f*f<=hi;f++)for(let i=(f-lo%f)%f;i<flags.length;i+=f)flags[i]=1;
+ for(let i=0;i<flags.length;i++)if(!flags[i]&&!exclusions.get(b).has(lo+i))blue.push(lo+i);
+ if(blue.length!==count(b)-1)throw Error('candidate count mismatch');
+ return {block:b,blue,primes:primes.sort((a,b)=>a-b),cells:cells.toString('base64'),verified:base.blocks};
+}
+
 let teamReady;
 async function team(db,d){
  if(!d||!/^[a-f0-9]{32}$/.test(d.bot))throw Error('bot');
@@ -200,6 +247,7 @@ async function team(db,d){
  await teamReady;
  const sql=async(sql,...args)=>(await db.execute({sql,args})).rows;
  const now=Date.now(),bot=d.bot,maxBlock=Math.floor((400000000-332192807)/4096);
+ if(d.action==="candidates")return candidates(sql,d,now,maxBlock);
  if(d.action.startsWith("room"))return room(db,sql,d,now);
  if(d.action==='fleet'){
   // A short presence lease is separate from the seven-day candidate reservation.
