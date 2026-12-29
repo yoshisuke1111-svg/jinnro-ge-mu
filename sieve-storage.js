@@ -103,6 +103,7 @@ let teamReady;
 async function team(db,d){
  if(!d||!/^[a-f0-9]{32}$/.test(d.bot))throw Error('bot');
  if(!teamReady)teamReady=(async()=>{
+  await db.execute("CREATE TABLE IF NOT EXISTS sieve_fleet_v1(bot TEXT PRIMARY KEY, score INTEGER NOT NULL, lanes INTEGER NOT NULL, willing INTEGER NOT NULL, seen INTEGER NOT NULL)");
   await db.execute("CREATE TABLE IF NOT EXISTS sieve_ll_v1(p INTEGER PRIMARY KEY, block INTEGER NOT NULL, bot TEXT, ticket TEXT, until_ms INTEGER DEFAULT 0,work INTEGER DEFAULT 0, outcome TEXT, method TEXT, residue TEXT)");
   await db.execute("CREATE INDEX IF NOT EXISTS sieve_ll_block ON sieve_ll_v1(block)");
   await db.execute("CREATE UNIQUE INDEX IF NOT EXISTS sieve_ll_bot ON sieve_ll_v1(bot) WHERE outcome IS NULL AND bot IS NOT NULL");
@@ -113,6 +114,18 @@ async function team(db,d){
  await teamReady;
  const sql=async(sql,...args)=>(await db.execute({sql,args})).rows;
  const now=Date.now(),bot=d.bot,maxBlock=Math.floor((400000000-332192807)/4096);
+ if(d.action==='fleet'){
+  // A short presence lease is separate from the seven-day candidate reservation.
+  const batch=await db.batch([
+   {sql:'DELETE FROM sieve_fleet_v1 WHERE seen<?',args:[now-65000]},
+   {sql:'INSERT INTO sieve_fleet_v1(bot,score,lanes,willing,seen) VALUES(?,?,?,?,?) ON CONFLICT(bot) DO UPDATE SET score=excluded.score,lanes=excluded.lanes,willing=excluded.willing,seen=excluded.seen',args:[bot,d.score,d.lanes,d.willing,now]},
+   {sql:'SELECT f.bot,f.score,f.lanes,f.willing,q.p FROM sieve_fleet_v1 f LEFT JOIN sieve_ll_v1 q ON q.bot=f.bot AND q.outcome IS NULL AND q.until_ms>? ORDER BY q.p IS NOT NULL DESC,f.score DESC,f.bot',args:[now]}
+  ],'write');
+  const fleet=batch[2].rows,eligible=fleet.filter(r=>r.willing);
+  const share=d.score*d.lanes/Math.max(1,fleet.reduce((n,r)=>n+r.score*r.lanes,0));
+  return {devices:fleet.length,screenBatch:Math.max(2,Math.min(12,Math.ceil(12*share*fleet.length))),
+   long:eligible.slice(0,Math.ceil(fleet.length/2)).some(r=>r.bot===bot)||eligible.some(r=>r.bot===bot&&r.p!=null)};
+ }
  if(d.action==="atlas")return atlas(sql,now,maxBlock);
  if(d.action.startsWith("ll"))return fullQueue(sql,d,now,bot);
  const active="state IN ('busy','ok')";
@@ -125,8 +138,8 @@ async function team(db,d){
     UNION SELECT (SELECT COALESCE(MAX(block)+1,0) FROM sieve_team_v1)+i FROM seq)
    INSERT OR IGNORE INTO sieve_team_v1(block,bot,ticket,started,until_ms,state)
    SELECT n,?,lower(hex(randomblob(18))),?,?,'busy' FROM candidates WHERE n<=? ORDER BY n
-   LIMIT (SELECT max(0,min(12,24-count(*))) FROM sieve_team_v1 WHERE state='busy' AND bot=?)
-   RETURNING block,ticket`,bot,now,now+180000,maxBlock,bot);
+   LIMIT (SELECT max(0,min(?,24-count(*))) FROM sieve_team_v1 WHERE state='busy' AND bot=?)
+   RETURNING block,ticket`,bot,now,now+180000,maxBlock,d.size||12,bot);
   return {jobs:jobs.sort((a,b)=>a.block-b.block)};
  }
  if(d.action==='free'||d.action==='done'){
