@@ -234,6 +234,58 @@ async function candidates(sql,d,now,last){
  return {offset,last,block:b,blue,primes:primes.sort((a,b)=>a-b),cells:cells.toString('base64'),verified:base.blocks};
 }
 
+// A page contains 32×32 blocks. Bit i stores the result for prime exponent i
+// within the block, in ascending order, just like the table.
+let overviewCache;
+const dotCache=new Map();
+async function dotOverview(sql,now){
+ if(overviewCache&&now-overviewCache.time<12000)return overviewCache.data;
+ const data=(async()=>{
+  const rows=await sql("SELECT (block >> 10) AS page,count(*) AS n,max(removed>0) AS red,max(units>removed) AS blue FROM sieve_team_v1 WHERE state='ok' GROUP BY (block >> 10)");
+  const a=Buffer.alloc((1+(wideLast>>10))*2);
+  for(const r of rows)a.writeUInt16LE(r.n+2048*r.red+4096*r.blue,2*r.page);
+  return {pages:a.toString('base64')};
+ })();
+ overviewCache={time:now,data};
+ try{return await data;}catch(e){overviewCache=null;throw e;}
+}
+async function dotPage(sql,now,page){
+ if(!Number.isInteger(page)||page<0||page>(wideLast>>10))throw Error('invalid dot page');
+ const cached=dotCache.get(page);
+ if(cached&&now-cached.time<30000)return cached.data;
+ const data=(async()=>{
+  const first=page*1024,last=Math.min(first+1023,wideLast);
+  const rows=await sql("SELECT block,units,result FROM sieve_team_v1 WHERE state='ok' AND block BETWEEN ? AND ? ORDER BY block",first,last);
+  const marks=await sql("SELECT p,verdict FROM sieve_room_v1 WHERE verdict IN ('composite','prime') AND p BETWEEN ? AND ?",lowN(first),highN(last));
+  const other=new Map(marks.map(m=>[m.p,m.verdict]));
+  const bits=Buffer.alloc(34*1024),gold=[];
+  if(rows.length){
+   const lo=lowN(first),hi=highN(last),flags=new Uint8Array(hi-lo+1),small=new Uint8Array(Math.floor(Math.sqrt(hi))+1);
+   for(let f=2;f<small.length;f++)if(!small[f]){
+    for(let j=f*f;j<small.length;j+=f)small[j]=1;
+    for(let j=(f-lo%f)%f;j<flags.length;j+=f)flags[j]=1;
+   }
+   for(const row of rows){
+    const base=(row.block-first)*34,removed=new Set(JSON.parse(row.result).map(v=>v[0]));
+    let i=0;
+    for(let p=lowN(row.block),end=highN(row.block);p<=end;p++)if(!flags[p-lo]){
+     if(i<256){
+      if(removed.has(p)||other.get(p)==='composite')bits[base+2+(i>>3)]|=1<<(i%8);
+      if(other.get(p)==='prime')gold.push((row.block-first)*256+i);
+     }
+     i++;
+    }
+    if(i!==row.units)throw Error('invalid exponent count');
+    bits.writeUInt16LE(Math.min(256,i),base);
+   }
+  }
+  return {pixels:bits.toString('base64'),gold,count:rows.length};
+ })();
+ dotCache.delete(page);dotCache.set(page,{time:now,data});
+ if(dotCache.size>32)dotCache.delete(dotCache.keys().next().value);
+ try{return await data;}catch(e){dotCache.delete(page);throw e;}
+}
+
 let teamReady;
 async function team(db,d){
  if(!d||!/^[a-f0-9]{32}$/.test(d.bot))throw Error('bot');
@@ -254,6 +306,8 @@ async function team(db,d){
  const now=Date.now(),bot=d.bot,maxBlock=d.wide?wideLast:16554;
  const offset=d.wide?Math.floor((d.block||0)/pageSize)*pageSize:0;
  const pageLast=Math.min(maxBlock,offset+pageSize-1);
+ if(d.action==='dotmap')return dotOverview(sql,now);
+ if(d.action==='pixels')return dotPage(sql,now,d.page);
  if(d.action==='tiles'){
   const ids=d.blocks;
   if(!Array.isArray(ids)||!ids.length||ids.length>16||ids.some(b=>!Number.isInteger(b)||b<0||b>wideLast))throw Error('tiles');
