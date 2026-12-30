@@ -314,10 +314,10 @@ async function dotPage(sql,now,page){
  try{return await data;}catch(e){dotCache.delete(page);throw e;}
 }
 
-let teamReady;
+let teamReady,blockedUntil=0,readable=false;
 async function team(db,d){
  if(!d||!/^[a-f0-9]{32}$/.test(d.bot))throw Error('bot');
- if(!teamReady)teamReady=(async()=>{
+ if(Date.now()>=blockedUntil&&!teamReady)teamReady=(async()=>{
   await db.execute("CREATE TABLE IF NOT EXISTS sieve_room_v1(p INTEGER NOT NULL,kind TEXT NOT NULL,step INTEGER NOT NULL,r TEXT NOT NULL,verdict TEXT NOT NULL,factor TEXT,PRIMARY KEY(p,kind))");
   await db.execute("CREATE TABLE IF NOT EXISTS sieve_room_task_v1(p INTEGER NOT NULL,kind TEXT NOT NULL,step INTEGER NOT NULL,slot INTEGER NOT NULL,bot TEXT,ticket TEXT,until_ms INTEGER NOT NULL DEFAULT 0,value TEXT,PRIMARY KEY(p,kind,step,slot))");
   await db.execute("CREATE TABLE IF NOT EXISTS sieve_room_member_v1(p INTEGER NOT NULL,kind TEXT NOT NULL,bot TEXT NOT NULL,seen INTEGER NOT NULL,PRIMARY KEY(p,kind,bot))");
@@ -337,13 +337,30 @@ async function team(db,d){
 
   await db.execute("CREATE INDEX IF NOT EXISTS sieve_team_expiry ON sieve_team_v1(state,until_ms)");
  })().catch(e=>{teamReady=null;throw e});
- await teamReady;
+ try{await teamReady;}catch(e){
+  if(e.code!=='BLOCKED')throw e;
+  if(Date.now()>=blockedUntil){
+   blockedUntil=Date.now()+60000;
+   readable=false;
+   try{await db.execute('SELECT block FROM sieve_team_v1 LIMIT 1');readable=true;}
+   catch(err){console.warn('sieve read probe',String(err.code).replace(/[^A-Z_]/g,''));}
+   console.warn('sieve existing tables readable',readable);
+  }
+ }
+ const limited=Date.now()<blockedUntil;
+ if(limited&&(!readable||!['candidates','read','reds','redlist','dotmap','pixels','tiles','roommarks','atlas','refinestats'].includes(d.action)||d.owner)){
+  throw Object.assign(Error('blocked'),{code:'BLOCKED'});
+ }
  const sql=async(sql,...args)=>(await db.execute({sql,args})).rows;
  const now=Date.now(),bot=d.bot,maxBlock=d.wide?wideLast:16554;
  const offset=d.wide?Math.floor((d.block||0)/pageSize)*pageSize:0;
  const pageLast=Math.min(maxBlock,offset+pageSize-1);
  const stage=d.stage===2?2:1,rt=stage===2?'sieve_deep_v1':'sieve_refine_v1';
  // Public numbers are stable. Never return device keys or reservation tokens here.
+ if(limited&&d.action==='redlist'){
+  const top=(await sql("SELECT coalesce(max(block),-1) AS top FROM sieve_team_v1 WHERE state='ok'"))[0].top;
+  return {owners:[],top,limited:true};
+ }
  if(d.action==='crew'||d.action==='redlist'){
   if(d.action==='redlist'){
    await sql(`INSERT OR IGNORE INTO sieve_number_v1(bot)
@@ -365,7 +382,7 @@ async function team(db,d){
    const rows=await sql("SELECT p,kind,factor FROM sieve_room_v1 WHERE verdict='composite' AND p>? ORDER BY p LIMIT 128",d.after);
    return {rows,next:rows.length===128?rows.at(-1).p:null};
   }
-  const rows=await sql(`SELECT t.block,t.result,t.removed,n.num AS a,n1.num AS b,n2.num AS c
+  const rows=await sql(limited?`SELECT block,result,removed FROM sieve_team_v1 WHERE state='ok' AND block>? AND block<=? AND removed>0 ORDER BY block LIMIT 96`:`SELECT t.block,t.result,t.removed,n.num AS a,n1.num AS b,n2.num AS c
     FROM sieve_team_v1 t LEFT JOIN sieve_refine_v1 r ON r.block=t.block AND r.state='ok'
     LEFT JOIN sieve_deep_v1 s ON s.block=t.block AND s.state='ok'
     LEFT JOIN sieve_number_v1 n ON n.bot=t.bot LEFT JOIN sieve_number_v1 n1 ON n1.bot=r.bot LEFT JOIN sieve_number_v1 n2 ON n2.bot=s.bot
@@ -604,7 +621,7 @@ async function sieveStorage(req,res,json,readBody){
     catch(e){
       const reason=String(e.message||'').match(/(?:blocked|quota|exceeded|limit|unauthorized|expired|forbidden|too many|database is locked|no such (?:column|table)|syntax error|too large|timeout|fetch failed|read.only|monthly|suspended|not found|too big|not authorized|not supported|SQLITE_[A-Z_]+|HTTP [0-9]+|[45][0-9][0-9])/ig);
       console.warn('sieve team error',String(e.code||e.name).replace(/[^A-Za-z0-9_]/g,'').slice(0,45),reason?.slice(0,8).join(' '),e.stack?.split('\n').find(l=>l.includes('sieve-storage.js:'))?.match(/sieve-storage.js:\d+/)?.[0]);
-      return json(res,503,{error:'team storage unavailable'});
+      return json(res,503,{error:e.code==='BLOCKED'?'storage_blocked':'team storage unavailable'});
     }
   }
   const privateSave=/^device-[a-f0-9]{64}$/.test(mode);
