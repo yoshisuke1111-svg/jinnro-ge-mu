@@ -81,20 +81,22 @@ const blockN=p=>p<=400000000?Math.floor((p-332192807)/4096):16555+Math.floor((p-
 // A proper divisor is q=2*k*p+1. Store only the index in the block
 // (12 bits) and k-1 (8 bits); both p and q are recovered exactly.
 function packHits(b,hits){
- const a=Buffer.alloc(hits.length*3),lo=lowN(b);
+ const wide=hits.some(([p,q])=>(q-1)/(2*p)>256),stride=wide?4:3,scale=wide?65536:256;
+ const a=Buffer.alloc(hits.length*stride),lo=lowN(b);
  for(let i=0;i<hits.length;i++){
   const [p,q]=hits[i],offset=p-lo,k=(q-1)/(2*p);
-  if(!Number.isInteger(offset)||offset<0||p>highN(b)||!Number.isInteger(k)||k<1||k>256)throw Error('invalid proof');
-  a.writeUIntLE(offset*256+k-1,3*i,3);
+  if(!Number.isInteger(offset)||offset<0||p>highN(b)||!Number.isInteger(k)||k<1||k>scale)throw Error('invalid proof');
+  a.writeUIntLE(offset*scale+k-1,stride*i,stride);
  }
- return 'b1:'+a.toString('base64');
+ return (wide?'b2:':'b1:')+a.toString('base64');
 }
 function unpackHits(b,value){
- if(!value.startsWith('b1:'))return JSON.parse(value);
+ if(!/^b[12]:/.test(value))return JSON.parse(value);
+ const stride=value.startsWith('b2:')?4:3,scale=stride===4?65536:256;
  const a=Buffer.from(value.slice(3),'base64'),lo=lowN(b),out=[];
- if(a.length%3)throw Error('invalid packed proof');
- for(let i=0;i<a.length;i+=3){
-  const n=a.readUIntLE(i,3),p=lo+(n>>8),k=(n&255)+1;
+ if(a.length%stride)throw Error('invalid packed proof');
+ for(let i=0;i<a.length;i+=stride){
+  const n=a.readUIntLE(i,stride),p=lo+Math.floor(n/scale),k=n%scale+1;
   if(p>highN(b))throw Error('invalid packed index');
   out.push([p,2*k*p+1]);
  }
@@ -324,6 +326,8 @@ async function team(db,d){
   await db.execute("CREATE UNIQUE INDEX IF NOT EXISTS sieve_ll_bot ON sieve_ll_v1(bot) WHERE outcome IS NULL AND bot IS NOT NULL");
   await db.execute("CREATE TABLE IF NOT EXISTS sieve_team_v1(id INTEGER PRIMARY KEY, block INTEGER NOT NULL, bot TEXT NOT NULL, ticket TEXT NOT NULL UNIQUE, started INTEGER NOT NULL, until_ms INTEGER NOT NULL, state TEXT NOT NULL, units INTEGER DEFAULT 0, removed INTEGER DEFAULT 0, elapsed INTEGER DEFAULT 0, result TEXT)");
   await db.execute("CREATE UNIQUE INDEX IF NOT EXISTS sieve_team_claim ON sieve_team_v1(block) WHERE state IN ('busy','ok')");
+  await db.execute("CREATE TABLE IF NOT EXISTS sieve_refine_v1(block INTEGER PRIMARY KEY, bot TEXT NOT NULL,ticket TEXT NOT NULL,until_ms INTEGER NOT NULL,state TEXT NOT NULL,checked INTEGER DEFAULT 0,removed INTEGER DEFAULT 0,elapsed INTEGER DEFAULT 0)");
+  await db.execute("CREATE INDEX IF NOT EXISTS sieve_refine_state ON sieve_refine_v1(state,until_ms)");
   await db.execute("CREATE INDEX IF NOT EXISTS sieve_team_expiry ON sieve_team_v1(state,until_ms)");
  })().catch(e=>{teamReady=null;throw e});
  await teamReady;
@@ -331,8 +335,49 @@ async function team(db,d){
  const now=Date.now(),bot=d.bot,maxBlock=d.wide?wideLast:16554;
  const offset=d.wide?Math.floor((d.block||0)/pageSize)*pageSize:0;
  const pageLast=Math.min(maxBlock,offset+pageSize-1);
+ if(d.action==='refinestats'){
+  const r=(await sql("SELECT count(*) AS blocks,coalesce(sum(checked),0) AS checked,coalesce(sum(removed),0) AS removed FROM sieve_refine_v1 WHERE state='ok'"))[0];
+  return r;
+ }
+ if(d.action==='refineclaim'){
+  await sql("DELETE FROM sieve_refine_v1 WHERE state='busy' AND until_ms<=?",now);
+  const jobs=await sql(`INSERT OR IGNORE INTO sieve_refine_v1(block,bot,ticket,until_ms,state)
+   SELECT block,?,lower(hex(randomblob(18))),?,'busy' FROM sieve_team_v1 t
+   WHERE state='ok' AND units>removed AND NOT EXISTS(SELECT 1 FROM sieve_refine_v1 r WHERE r.block=t.block)
+   ORDER BY block LIMIT ?
+   RETURNING block,ticket`,bot,now+300000,d.size);
+  for(const j of jobs){
+   const r=(await sql("SELECT result,units FROM sieve_team_v1 WHERE block=? AND state='ok'",j.block))[0];
+   j.hits=unpackHits(j.block,r.result);j.units=r.units;
+  }
+  return {jobs};
+ }
+ if(d.action==='refineread'){
+  const r=(await sql("SELECT r.state,t.result,t.units FROM sieve_refine_v1 r JOIN sieve_team_v1 t ON t.block=r.block AND t.state='ok' WHERE r.block=? AND r.ticket=? AND r.bot=?",d.block,d.ticket,bot))[0];
+  return r?{state:r.state,hits:unpackHits(d.block,r.result),units:r.units}:{missing:true};
+ }
+ if(d.action==='refinefree'){
+  await sql("DELETE FROM sieve_refine_v1 WHERE block=? AND ticket=? AND bot=? AND state='busy'",d.block,d.ticket,bot);
+  return {released:true};
+ }
+ if(d.action==='refinecommit'){
+  const r=(await sql("SELECT r.state,t.result,t.units,t.removed FROM sieve_refine_v1 r JOIN sieve_team_v1 t ON t.block=r.block AND t.state='ok' WHERE r.block=? AND r.ticket=? AND r.bot=?",d.block,d.ticket,bot))[0];
+  if(!r)return {stale:true};
+  if(r.state==='ok')return {saved:true,duplicate:true,hits:unpackHits(d.block,r.result),units:r.units};
+  if(!d.good)return {mismatch:true};
+  const before=unpackHits(d.block,r.result),merged=[...before,...d.hits].sort((a,b)=>a[0]-b[0]);
+  if(new Set(merged.map(x=>x[0])).size!==merged.length||merged.length>r.units||d.checked!==r.units-before.length)throw Error('refine coverage mismatch');
+  const packed=packHits(d.block,merged);
+  const res=await db.batch([
+   {sql:"UPDATE sieve_team_v1 SET result=?,removed=? WHERE block=? AND state='ok' AND result=? AND EXISTS(SELECT 1 FROM sieve_refine_v1 WHERE block=? AND ticket=? AND bot=? AND state='busy')",args:[packed,merged.length,d.block,r.result,d.block,d.ticket,bot]},
+   {sql:"UPDATE sieve_refine_v1 SET state='ok',checked=?,removed=?,elapsed=max(1,?-until_ms+300000) WHERE block=? AND ticket=? AND bot=? AND state='busy' AND EXISTS(SELECT 1 FROM sieve_team_v1 WHERE block=? AND state='ok' AND result=?) RETURNING block",args:[d.checked,d.hits.length,now,d.block,d.ticket,bot,d.block,packed]}
+  ],'write');
+  if(!res[1].rows.length)return {stale:true};
+  snapshot=null;overviewCache=null;dotCache.delete(d.block>>10);
+  return {saved:true,hits:merged,units:r.units};
+ }
  if(d.action==='storageaudit'){
-  const r=(await sql("SELECT count(*) AS blocks,sum(units) AS units,sum(removed) AS removed,sum(length(result)) AS bytes,sum(CASE WHEN substr(result,1,3)='b1:' THEN 1 ELSE 0 END) AS compact,sum(CASE WHEN substr(result,1,3)='b1:' THEN length(result) ELSE 0 END) AS packedBytes FROM sieve_team_v1 WHERE state='ok'"))[0];
+  const r=(await sql("SELECT count(*) AS blocks,sum(units) AS units,sum(removed) AS removed,sum(length(result)) AS bytes,sum(CASE WHEN substr(result,1,3) IN ('b1:','b2:') THEN 1 ELSE 0 END) AS compact,sum(CASE WHEN substr(result,1,3) IN ('b1:','b2:') THEN length(result) ELSE 0 END) AS packedBytes FROM sieve_team_v1 WHERE state='ok'"))[0];
   return {storage:r};
  }
  if(d.action==='compact'){
