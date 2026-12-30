@@ -264,7 +264,7 @@ async function candidates(sql,d,now,last){
 let overviewCache;
 const dotCache=new Map();
 async function dotOverview(sql,now){
- if(overviewCache&&now-overviewCache.time<12000)return overviewCache.data;
+ if(overviewCache&&now-overviewCache.time<120000)return overviewCache.data;
  const data=(async()=>{
   const rows=await sql("SELECT (block >> 10) AS page,count(*) AS n,max(removed>0) AS red,max(units>removed) AS blue,sum(units) AS units,sum(removed) AS removed,max(block) AS top FROM sieve_team_v1 WHERE state='ok' GROUP BY (block >> 10)");
   const a=Buffer.alloc((1+(wideLast>>10))*2);
@@ -315,6 +315,36 @@ async function dotPage(sql,now,page){
 }
 
 let teamReady,blockedUntil=0,readable=false;
+const timedStats=new Map();
+async function cachedStat(key,now,ttl,load){
+ const old=timedStats.get(key);
+ if(old&&now-old.time<ttl)return old.data;
+ const data=Promise.resolve().then(load);
+ timedStats.set(key,{time:now,data});
+ try{return await data;}catch(e){if(timedStats.get(key)?.data===data)timedStats.delete(key);throw e;}
+}
+// Search a bounded window for holes, progressing round-robin. New blocks
+// come from the indexed high-water mark. The unique active-block index
+// still prevents overlapping leases, including across concurrent requests.
+const leaseCursor=new Map();
+async function reserveBlocks(sql,now,bot,maxBlock,size,cap){
+ await sql("UPDATE sieve_team_v1 SET state='expired' WHERE state='busy' AND until_ms<=?",now);
+ const top=Number((await sql("SELECT COALESCE(MAX(block),-1) AS top FROM sieve_team_v1 WHERE block<=?",maxBlock))[0].top);
+ const start=Math.min(leaseCursor.get(maxBlock)||0,Math.max(0,top));
+ const end=Math.min(top,start+511);
+ leaseCursor.set(maxBlock,end>=top?0:end+1);
+ const jobs=await sql(`WITH RECURSIVE scan(n) AS (SELECT ? WHERE ?<=? UNION ALL SELECT n+1 FROM scan WHERE n<?),
+ fresh(i) AS (VALUES(0) UNION ALL SELECT i+1 FROM fresh WHERE i<11),
+ candidates(n) AS (
+ SELECT n FROM scan WHERE NOT EXISTS(SELECT 1 FROM sieve_team_v1 b WHERE b.block=n AND b.state IN ('busy','ok'))
+ UNION ALL SELECT (SELECT COALESCE(MAX(block),-1) FROM sieve_team_v1 WHERE block<=?)+1+i FROM fresh)
+ INSERT OR IGNORE INTO sieve_team_v1(block,bot,ticket,started,until_ms,state)
+ SELECT n,?,lower(hex(randomblob(18))),?,?,'busy' FROM candidates
+ WHERE n<=? ORDER BY n LIMIT (SELECT max(0,min(?,?-count(*))) FROM sieve_team_v1 WHERE state='busy' AND bot=?)
+ RETURNING block,ticket`,start,start,end,end,maxBlock,bot,now,now+180000,maxBlock,size,cap,bot);
+ return jobs.sort((a,b)=>a.block-b.block);
+}
+const refineCursor=new Map();
 async function team(db,d){
  if(!d||!/^[a-f0-9]{32}$/.test(d.bot))throw Error('bot');
  if(Date.now()>=blockedUntil&&!teamReady)teamReady=(async()=>{
@@ -336,6 +366,11 @@ async function team(db,d){
   await db.execute("CREATE INDEX IF NOT EXISTS sieve_deep_state ON sieve_deep_v1(state,until_ms)");
 
   await db.execute("CREATE INDEX IF NOT EXISTS sieve_team_expiry ON sieve_team_v1(state,until_ms)");
+  await db.execute("CREATE INDEX IF NOT EXISTS sieve_team_state_block ON sieve_team_v1(state,block)");
+  await db.execute("CREATE INDEX IF NOT EXISTS sieve_team_bot_state ON sieve_team_v1(bot,state)");
+  await db.execute("CREATE INDEX IF NOT EXISTS sieve_team_recent_ok ON sieve_team_v1(started+elapsed) WHERE state='ok'");
+  await db.execute("CREATE INDEX IF NOT EXISTS sieve_refine_bot_state ON sieve_refine_v1(bot,state)");
+  await db.execute("CREATE INDEX IF NOT EXISTS sieve_deep_bot_state ON sieve_deep_v1(bot,state)");
  })().catch(e=>{teamReady=null;throw e});
  try{await teamReady;}catch(e){
   if(e.code!=='BLOCKED')throw e;
@@ -416,18 +451,21 @@ async function team(db,d){
   return {saved:!!saved[1].rowsAffected};
  }
  if(d.action==='refinestats'){
-  const r=(await sql(`SELECT count(*) AS blocks,coalesce(sum(checked),0) AS checked,coalesce(sum(removed),0) AS removed FROM ${rt} WHERE state='ok'`))[0];
+  const r=(await cachedStat('refine:'+stage,now,60000,()=>sql(`SELECT count(*) AS blocks,coalesce(sum(checked),0) AS checked,coalesce(sum(removed),0) AS removed FROM ${rt} WHERE state='ok'`)))[0];
   return r;
  }
  if(d.action==='refineclaim'){
   await sql('INSERT OR IGNORE INTO sieve_number_v1(bot) VALUES(?)',bot);
   const me=(await sql('SELECT num FROM sieve_number_v1 WHERE bot=?',bot))[0].num;
   await sql(`DELETE FROM ${rt} WHERE state='busy' AND until_ms<=?`,now);
+  const top=Number((await sql("SELECT COALESCE(MAX(block),-1) AS top FROM sieve_team_v1 WHERE state='ok' AND block<=?",maxBlock))[0].top);
+  const key=stage+':'+maxBlock,start=Math.min(refineCursor.get(key)||0,Math.max(0,top)),end=Math.min(top,start+2047);
   const jobs=await sql(`INSERT OR IGNORE INTO ${rt}(block,bot,ticket,until_ms,state)
    SELECT block,?,lower(hex(randomblob(18))),?,'busy' FROM sieve_team_v1 t
-   WHERE state='ok' AND units>removed AND ${stage===2?"EXISTS(SELECT 1 FROM sieve_refine_v1 p WHERE p.block=t.block AND p.state='ok') AND":''} NOT EXISTS(SELECT 1 FROM ${rt} r WHERE r.block=t.block)
+   WHERE t.block BETWEEN ? AND ? AND state='ok' AND units>removed AND ${stage===2?"EXISTS(SELECT 1 FROM sieve_refine_v1 p WHERE p.block=t.block AND p.state='ok') AND":''} NOT EXISTS(SELECT 1 FROM ${rt} r WHERE r.block=t.block)
    ORDER BY block LIMIT (SELECT max(0,min(?,24-count(*))) FROM ${rt} WHERE bot=? AND state='busy')
-   RETURNING block,ticket`,bot,now+(d.dynamic?90000:300000),d.size,bot);
+   RETURNING block,ticket`,bot,now+(d.dynamic?90000:300000),start,end,d.size,bot);
+  if(!jobs.length)refineCursor.set(key,end>=top?0:end+1);
   if(jobs.length){
    const rows=await sql("SELECT block,result,units FROM sieve_team_v1 WHERE state='ok' AND block IN ("+jobs.map(()=>'?').join(',')+")",...jobs.map(j=>j.block));
    const byBlock=new Map(rows.map(r=>[r.block,r]));
@@ -470,7 +508,7 @@ async function team(db,d){
    return latest?{saved:true,duplicate:true,hits:unpackHits(d.block,latest.result),units:latest.units}:{stale:true};
   }
   await sql('DELETE FROM sieve_resume_v1 WHERE stage=? AND block=?',stage,d.block);
-  snapshot=null;overviewCache=null;dotCache.delete(d.block>>10);
+  snapshot=null;dotCache.delete(d.block>>10);
   return {saved:true,hits:merged,units:r.units};
  }
  if(d.action==='storageaudit'){
@@ -524,23 +562,8 @@ async function team(db,d){
  }
  if(d.action==="atlas")return atlas(sql,now,pageLast,offset);
  if(d.action.startsWith("ll"))return fullQueue(sql,d,now,bot);
- const active="state IN ('busy','ok')";
  if(d.action==='reserve'){
-  await sql("UPDATE sieve_team_v1 SET state='expired' WHERE state='busy' AND until_ms<=?",now);
-  const jobs=await sql(`WITH RECURSIVE seq(i) AS (VALUES(0) UNION ALL SELECT i+1 FROM seq WHERE i<11),
-   candidates(n) AS (
-    SELECT a.block FROM sieve_team_v1 a WHERE a.state IN ('expired','bad','released','superseded')
-    AND NOT EXISTS(SELECT 1 FROM sieve_team_v1 b WHERE b.block=a.block AND b.${active})
-    UNION SELECT a.block+1 FROM sieve_team_v1 a WHERE a.state='ok' AND a.block<(SELECT COALESCE(MAX(block),0) FROM sieve_team_v1)
-      AND NOT EXISTS(SELECT 1 FROM sieve_team_v1 b WHERE b.block=a.block+1 AND b.${active})
-      AND NOT EXISTS(SELECT 1 FROM sieve_team_v1 b WHERE b.block=a.block+1)
-    UNION SELECT 0 WHERE NOT EXISTS(SELECT 1 FROM sieve_team_v1 WHERE block=0)
-    UNION SELECT (SELECT COALESCE(MAX(block)+1,0) FROM sieve_team_v1)+i FROM seq)
-   INSERT OR IGNORE INTO sieve_team_v1(block,bot,ticket,started,until_ms,state)
-   SELECT n,?,lower(hex(randomblob(18))),?,?,'busy' FROM candidates WHERE n<=? ORDER BY n
-   LIMIT (SELECT max(0,min(?,24-count(*))) FROM sieve_team_v1 WHERE state='busy' AND bot=?)
-   RETURNING block,ticket`,bot,now,now+180000,maxBlock,d.size||12,bot);
-  return {jobs:jobs.sort((a,b)=>a.block-b.block)};
+  return {jobs:await reserveBlocks(sql,now,bot,maxBlock,d.size||12,24)};
  }
  if(d.action==='free'||d.action==='done'){
   const items=d.items,free=d.action==='free';
@@ -568,7 +591,7 @@ async function team(db,d){
   }
   queries.push({sql:`SELECT a.ticket,a.block,a.state,EXISTS(SELECT 1 FROM sieve_team_v1 b WHERE b.block=a.block AND b.state='ok') AS covered FROM sieve_team_v1 a WHERE a.bot=? AND a.ticket IN (${keys})`,args});
   const rows=(await db.batch(queries,'write')).at(-1).rows;
-  snapshot=null;overviewCache=null;
+  snapshot=null;
   for(const j of items)dotCache.delete(j.block>>10);
   const states=[],covered=[];
   for(const j of items){
@@ -580,17 +603,8 @@ async function team(db,d){
   return {states,covered};
  }
  if(d.action==='claim'){
-  await sql("UPDATE sieve_team_v1 SET state='expired' WHERE state='busy' AND until_ms<=?",now);
-  const ticket=crypto.randomUUID();
-  // An unsuccessful attempt leaves a hole. Prefer it over the next fresh block.
-  const r=await sql(`WITH candidate AS (SELECT COALESCE(
-   (SELECT MIN(a.block) FROM sieve_team_v1 a WHERE a.state IN ('expired','bad','released','superseded')
-    AND NOT EXISTS(SELECT 1 FROM sieve_team_v1 b WHERE b.block=a.block AND b.${active})),
-   (SELECT COALESCE(MAX(block)+1,0) FROM sieve_team_v1)) AS n)
-   INSERT INTO sieve_team_v1(block,bot,ticket,started,until_ms,state)
-   SELECT n,?,?,?,?,'busy' FROM candidate WHERE n<=? AND (SELECT count(*) FROM sieve_team_v1 WHERE state='busy' AND bot=?)<2
-   RETURNING block,ticket`,bot,ticket,now,now+180000,maxBlock,bot);
-  return r.length?{block:Number(r[0].block),ticket}:{idle:true};
+  const jobs=await reserveBlocks(sql,now,bot,maxBlock,1,2);
+  return jobs.length?jobs[0]:{idle:true};
  }
  if(d.action==='finish'||d.action==='release'){
   const state=d.action==='release'?'released':d.good?'ok':'bad';
@@ -599,16 +613,19 @@ async function team(db,d){
   if(!rows.length)return {stale:true};
   if(state==='released')return {released:true};
   if(state==='bad')return {mismatch:true};
-  snapshot=null;overviewCache=null;dotCache.delete(d.block>>10);
+  snapshot=null;dotCache.delete(d.block>>10);
  }
  if(d.action==='read'){
   const rows=await sql("SELECT result FROM sieve_team_v1 WHERE block=? AND state='ok'",d.block);
   return rows.length?{hits:unpackHits(d.block,rows[0].result)}:{missing:true};
  }
- const all=(await sql("SELECT count(*) AS blocks,coalesce(sum(units),0) AS units,coalesce(sum(removed),0) AS removed,max(block) AS top FROM sieve_team_v1 WHERE state='ok'"))[0];
- const bots=await sql(`SELECT substr(bot,1,8) AS label, bot=? AS mine,sum(units) AS units,sum(removed) AS removed,sum(state='ok') AS good,sum(state='bad') AS bad,sum(CASE WHEN state='ok' AND started>0 THEN elapsed ELSE 0 END) AS ms,sum(CASE WHEN state='ok' AND started>0 THEN units ELSE 0 END) AS timedUnits FROM sieve_team_v1 WHERE state IN ('ok','bad') GROUP BY bot ORDER BY mine DESC,units DESC LIMIT 12`,bot);
+ const overview=await dotOverview(sql,now);
+ const all={blocks:overview.blocks,units:overview.units,removed:overview.removed,top:overview.top};
+ const rows=await cachedStat('bots',now,120000,()=>sql(`SELECT bot,sum(units) AS units,sum(removed) AS removed,sum(state='ok') AS good,sum(state='bad') AS bad,sum(CASE WHEN state='ok' AND started>0 THEN elapsed ELSE 0 END) AS ms,sum(CASE WHEN state='ok' AND started>0 THEN units ELSE 0 END) AS timedUnits FROM sieve_team_v1 WHERE state IN ('ok','bad') GROUP BY bot ORDER BY units DESC`));
+ const bots=[...rows.filter(r=>r.bot===bot),...rows.filter(r=>r.bot!==bot)].slice(0,12).map(({bot:b,...r})=>({...r,label:b.slice(0,8),mine:b===bot?1:0}));
  const live=await sql("SELECT count(distinct bot) AS n FROM sieve_team_v1 WHERE state='busy' AND until_ms>?",now);
- return {all,bots,live:live[0].n};
+ return {all,bots,live:live[0].n,asOf:overviewCache?.time||now};
+
 }
 
 async function sieveStorage(req,res,json,readBody){
