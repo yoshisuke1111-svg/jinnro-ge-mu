@@ -53,7 +53,7 @@ async function fullQueue(sql,d,now,bot){
    const rows=await sql("SELECT block,result FROM sieve_team_v1 t WHERE state='ok' AND t.block<16555 AND NOT EXISTS(SELECT 1 FROM sieve_ll_v1 q WHERE q.block=t.block) ORDER BY block LIMIT 1");
    if(rows.length){
     const {block,result}=rows[0],low=332192807+4096*block,high=Math.min(400000000,low+4095);
-    const excluded=new Set(JSON.parse(result).map(x=>x[0])),mark=new Uint8Array(high-low+1);
+    const excluded=new Set(unpackHits(block,result).map(x=>x[0])),mark=new Uint8Array(high-low+1);
     for(let f=2;f*f<=high;f++)for(let i=(f-low%f)%f;i<mark.length;i+=f)mark[i]=1;
     const values=[];
     for(let i=0;i<mark.length;i++)if(!mark[i]&&!excluded.has(low+i))values.push(low+i);
@@ -78,6 +78,28 @@ const pageSize=16640,wideLast=16555+Math.floor((60000000000-400000001)/4096);
 const lowN=b=>b<16555?332192807+4096*b:400000001+4096*(b-16555);
 const highN=b=>Math.min(b<16555?400000000:60000000000,lowN(b)+4095);
 const blockN=p=>p<=400000000?Math.floor((p-332192807)/4096):16555+Math.floor((p-400000001)/4096);
+// A proper divisor is q=2*k*p+1. Store only the index in the block
+// (12 bits) and k-1 (8 bits); both p and q are recovered exactly.
+function packHits(b,hits){
+ const a=Buffer.alloc(hits.length*3),lo=lowN(b);
+ for(let i=0;i<hits.length;i++){
+  const [p,q]=hits[i],offset=p-lo,k=(q-1)/(2*p);
+  if(!Number.isInteger(offset)||offset<0||p>highN(b)||!Number.isInteger(k)||k<1||k>256)throw Error('invalid proof');
+  a.writeUIntLE(offset*256+k-1,3*i,3);
+ }
+ return 'b1:'+a.toString('base64');
+}
+function unpackHits(b,value){
+ if(!value.startsWith('b1:'))return JSON.parse(value);
+ const a=Buffer.from(value.slice(3),'base64'),lo=lowN(b),out=[];
+ if(a.length%3)throw Error('invalid packed proof');
+ for(let i=0;i<a.length;i+=3){
+  const n=a.readUIntLE(i,3),p=lo+(n>>8),k=(n&255)+1;
+  if(p>highN(b))throw Error('invalid packed index');
+  out.push([p,2*k*p+1]);
+ }
+ return out;
+}
 let snapshot;
 async function atlas(sql,now,last,offset=0){
  if(snapshot?.offset===offset && snapshot.last===last && now-snapshot.time<5000)return snapshot.data;
@@ -206,7 +228,7 @@ async function candidates(sql,d,now,last){
   const ids=keys.slice(i,i+64);
   const rows=await sql("SELECT block,result FROM sieve_team_v1 WHERE state='ok' AND block IN ("+ids.map(()=>'?').join(',')+")",...ids);
   for(const row of rows){
-   const b=row.block,removed=new Set(JSON.parse(row.result).map(x=>x[0]));
+   const b=row.block,removed=new Set(unpackHits(b,row.result).map(x=>x[0]));
    exclusions.set(b,removed);
    if(!count(b))continue;
    let remaining=count(b)-1;
@@ -225,7 +247,7 @@ async function candidates(sql,d,now,last){
  if(!exclusions.has(b)){
   const row=(await sql("SELECT result FROM sieve_team_v1 WHERE block=? AND state='ok'",b))[0];
   if(!row)return {missing:true};
-  exclusions.set(b,new Set(JSON.parse(row.result).map(x=>x[0])));
+  exclusions.set(b,new Set(unpackHits(b,row.result).map(x=>x[0])));
  }
  const lo=lowN(b),hi=highN(b),flags=new Uint8Array(hi-lo+1),blue=[];
  for(let f=2;f*f<=hi;f++)for(let i=(f-lo%f)%f;i<flags.length;i+=f)flags[i]=1;
@@ -241,10 +263,10 @@ const dotCache=new Map();
 async function dotOverview(sql,now){
  if(overviewCache&&now-overviewCache.time<12000)return overviewCache.data;
  const data=(async()=>{
-  const rows=await sql("SELECT (block >> 10) AS page,count(*) AS n,max(removed>0) AS red,max(units>removed) AS blue FROM sieve_team_v1 WHERE state='ok' GROUP BY (block >> 10)");
+  const rows=await sql("SELECT (block >> 10) AS page,count(*) AS n,max(removed>0) AS red,max(units>removed) AS blue,sum(units) AS units,sum(removed) AS removed,max(block) AS top FROM sieve_team_v1 WHERE state='ok' GROUP BY (block >> 10)");
   const a=Buffer.alloc((1+(wideLast>>10))*2);
   for(const r of rows)a.writeUInt16LE(r.n+2048*r.red+4096*r.blue,2*r.page);
-  return {pages:a.toString('base64')};
+  return {pages:a.toString('base64'),blocks:rows.reduce((n,r)=>n+r.n,0),units:rows.reduce((n,r)=>n+r.units,0),removed:rows.reduce((n,r)=>n+r.removed,0),top:rows.reduce((n,r)=>Math.max(n,r.top),-1)};
  })();
  overviewCache={time:now,data};
  try{return await data;}catch(e){overviewCache=null;throw e;}
@@ -266,7 +288,7 @@ async function dotPage(sql,now,page){
     for(let j=(f-lo%f)%f;j<flags.length;j+=f)flags[j]=1;
    }
    for(const row of rows){
-    const base=(row.block-first)*34,removed=new Set(JSON.parse(row.result).map(v=>v[0]));
+    const base=(row.block-first)*34,removed=new Set(unpackHits(row.block,row.result).map(v=>v[0]));
     let i=0;
     for(let p=lowN(row.block),end=highN(row.block);p<=end;p++)if(!flags[p-lo]){
      if(i<256){
@@ -309,6 +331,24 @@ async function team(db,d){
  const now=Date.now(),bot=d.bot,maxBlock=d.wide?wideLast:16554;
  const offset=d.wide?Math.floor((d.block||0)/pageSize)*pageSize:0;
  const pageLast=Math.min(maxBlock,offset+pageSize-1);
+ if(d.action==='storageaudit'){
+  const r=(await sql("SELECT count(*) AS blocks,sum(units) AS units,sum(removed) AS removed,sum(length(result)) AS bytes,sum(CASE WHEN substr(result,1,3)='b1:' THEN 1 ELSE 0 END) AS compact,sum(CASE WHEN substr(result,1,3)='b1:' THEN length(result) ELSE 0 END) AS packedBytes FROM sieve_team_v1 WHERE state='ok'"))[0];
+  return {storage:r};
+ }
+ if(d.action==='compact'){
+  // Small, restartable batches. Compare-and-swap preserves concurrent writes.
+  const rows=await sql("SELECT id,block,result,removed FROM sieve_team_v1 WHERE state='ok' AND id>? AND substr(result,1,1)='[' ORDER BY id LIMIT 256",d.after||0);
+  const updates=[];let before=0,after=0;
+  for(const r of rows){
+   const hits=unpackHits(r.block,r.result),packed=packHits(r.block,hits);
+   if(hits.length!==r.removed||JSON.stringify(unpackHits(r.block,packed))!==JSON.stringify(hits))throw Error('proof roundtrip');
+   if(packed.length>=r.result.length)continue;
+   before+=r.result.length;after+=packed.length;
+   updates.push({sql:"UPDATE sieve_team_v1 SET result=? WHERE id=? AND result=? AND state='ok'",args:[packed,r.id,r.result]});
+  }
+  if(updates.length)await db.batch(updates,'write');
+  return {scanned:rows.length,converted:updates.length,before,bytes:after,next:rows.at(-1)?.id||0};
+ }
  if(d.action==='dotmap')return dotOverview(sql,now);
  if(d.action==='pixels')return dotPage(sql,now,d.page);
  if(d.action==='tiles'){
@@ -317,10 +357,17 @@ async function team(db,d){
   const rows=await sql("SELECT block,result FROM sieve_team_v1 WHERE state='ok' AND block IN ("+ids.map(()=>'?').join(',')+")",...ids);
   const range=ids.map(()=>'(p BETWEEN ? AND ?)').join(' OR ');
   const marks=await sql("SELECT p,verdict,factor FROM sieve_room_v1 WHERE verdict IN ('prime','composite') AND ("+range+")",...ids.flatMap(b=>[lowN(b),highN(b)]));
-  return {tiles:rows.map(r=>[r.block,JSON.parse(r.result)]),marks};
+  return {tiles:rows.map(r=>[r.block,unpackHits(r.block,r.result)]),marks};
  }
  if(d.action==="candidates")return candidates(sql,d,now,pageLast);
- if(d.action.startsWith("room"))return room(db,sql,d,now);
+ if(d.action.startsWith("room")){
+  const result=await room(db,sql,d,now);
+  if(result.verdict==='composite'||result.verdict==='prime'){
+   const b=blockN(d.p);
+   if(b>=0){dotCache.delete(b>>10);snapshot=null;}
+  }
+  return result;
+ }
  if(d.action==='fleet'){
   // A short presence lease is separate from the seven-day candidate reservation.
   const batch=await db.batch([
@@ -360,11 +407,12 @@ async function team(db,d){
   // Read the final state in the same transaction, including previously acknowledged retries.
   const queries=items.map(j=>({
    sql:"UPDATE sieve_team_v1 SET state=?,units=?,removed=?,elapsed=max(1,?-started),result=? WHERE bot=? AND ticket=? AND block=? AND state='busy' AND until_ms>?",
-   args:[j.good?'ok':'bad',j.good?j.units:0,j.good?j.hits.length:0,now,j.good?JSON.stringify(j.hits):null,bot,j.ticket,j.block,now]
+   args:[j.good?'ok':'bad',j.good?j.units:0,j.good?j.hits.length:0,now,j.good?packHits(j.block,j.hits):null,bot,j.ticket,j.block,now]
   }));
   queries.push({sql:`SELECT ticket,block,state FROM sieve_team_v1 WHERE bot=? AND ticket IN (${keys})`,args});
   const rows=(await db.batch(queries,'write')).at(-1).rows;
-  snapshot=null;
+  snapshot=null;overviewCache=null;
+  for(const j of items)dotCache.delete(j.block>>10);
   return {states:items.map(j=>{
    const r=rows.find(r=>r.ticket===j.ticket&&Number(r.block)===j.block);
    return r?.state==='ok'?'ok':r?.state==='bad'?'bad':'stale';
@@ -386,14 +434,15 @@ async function team(db,d){
  if(d.action==='finish'||d.action==='release'){
   const state=d.action==='release'?'released':d.good?'ok':'bad';
   const rows=await sql("UPDATE sieve_team_v1 SET state=?,units=?,removed=?,elapsed=max(1,?-started),result=? WHERE bot=? AND ticket=? AND block=? AND state='busy' AND until_ms>? RETURNING block",
-    state,state==='ok'?d.units:0,state==='ok'?d.hits.length:0,now,state==='ok'?JSON.stringify(d.hits):null,bot,d.ticket,d.block,now);
+    state,state==='ok'?d.units:0,state==='ok'?d.hits.length:0,now,state==='ok'?packHits(d.block,d.hits):null,bot,d.ticket,d.block,now);
   if(!rows.length)return {stale:true};
   if(state==='released')return {released:true};
   if(state==='bad')return {mismatch:true};
+  snapshot=null;overviewCache=null;dotCache.delete(d.block>>10);
  }
  if(d.action==='read'){
   const rows=await sql("SELECT result FROM sieve_team_v1 WHERE block=? AND state='ok'",d.block);
-  return rows.length?{hits:JSON.parse(rows[0].result)}:{missing:true};
+  return rows.length?{hits:unpackHits(d.block,rows[0].result)}:{missing:true};
  }
  const all=(await sql("SELECT count(*) AS blocks,coalesce(sum(units),0) AS units,coalesce(sum(removed),0) AS removed,max(block) AS top FROM sieve_team_v1 WHERE state='ok'"))[0];
  const bots=await sql(`SELECT substr(bot,1,8) AS label, bot=? AS mine,sum(units) AS units,sum(removed) AS removed,sum(state='ok') AS good,sum(state='bad') AS bad,sum(CASE WHEN state='ok' THEN elapsed ELSE 0 END) AS ms FROM sieve_team_v1 WHERE state IN ('ok','bad') GROUP BY bot ORDER BY mine DESC,units DESC LIMIT 12`,bot);
