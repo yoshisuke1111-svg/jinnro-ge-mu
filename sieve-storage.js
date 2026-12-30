@@ -387,7 +387,7 @@ async function team(db,d){
   await sql("UPDATE sieve_team_v1 SET state='expired' WHERE state='busy' AND until_ms<=?",now);
   const jobs=await sql(`WITH RECURSIVE seq(i) AS (VALUES(0) UNION ALL SELECT i+1 FROM seq WHERE i<11),
    candidates(n) AS (
-    SELECT a.block FROM sieve_team_v1 a WHERE a.state IN ('expired','bad','released')
+    SELECT a.block FROM sieve_team_v1 a WHERE a.state IN ('expired','bad','released','superseded')
     AND NOT EXISTS(SELECT 1 FROM sieve_team_v1 b WHERE b.block=a.block AND b.${active})
     UNION SELECT (SELECT COALESCE(MAX(block)+1,0) FROM sieve_team_v1)+i FROM seq)
    INSERT OR IGNORE INTO sieve_team_v1(block,bot,ticket,started,until_ms,state)
@@ -404,26 +404,37 @@ async function team(db,d){
    await sql(`UPDATE sieve_team_v1 SET state='released' WHERE bot=? AND ticket IN (${keys}) AND state='busy'`,...args);
    return {released:true};
   }
-  // Read the final state in the same transaction, including previously acknowledged retries.
-  const queries=items.map(j=>({
-   sql:"UPDATE sieve_team_v1 SET state=?,units=?,removed=?,elapsed=max(1,?-started),result=? WHERE bot=? AND ticket=? AND block=? AND state='busy' AND until_ms>?",
-   args:[j.good?'ok':'bad',j.good?j.units:0,j.good?j.hits.length:0,now,j.good?packHits(j.block,j.hits):null,bot,j.ticket,j.block,now]
-  }));
-  queries.push({sql:`SELECT ticket,block,state FROM sieve_team_v1 WHERE bot=? AND ticket IN (${keys})`,args});
+  // The Python gateway independently verifies every block, even a delayed
+  // report. A work lease controls scheduling only, not mathematical validity.
+  // Adopt valid late reports atomically and never replace a committed result.
+  const queries=[];
+  for(const j of items){
+   if(j.good){
+    queries.push({sql:"UPDATE sieve_team_v1 SET state='superseded' WHERE block=? AND state='busy' AND ticket<>? AND EXISTS(SELECT 1 FROM sieve_team_v1 a WHERE a.bot=? AND a.ticket=? AND a.block=? AND a.state IN ('busy','expired','released','superseded')) AND NOT EXISTS(SELECT 1 FROM sieve_team_v1 a WHERE a.block=? AND a.state='ok')",
+     args:[j.block,j.ticket,bot,j.ticket,j.block,j.block]});
+    queries.push({sql:"UPDATE sieve_team_v1 SET state='ok',units=?,removed=?,elapsed=max(1,?-started),result=? WHERE bot=? AND ticket=? AND block=? AND state IN ('busy','expired','released','superseded') AND NOT EXISTS(SELECT 1 FROM sieve_team_v1 a WHERE a.block=? AND a.state='ok')",
+     args:[j.units,j.hits.length,now,packHits(j.block,j.hits),bot,j.ticket,j.block,j.block]});
+   }else queries.push({sql:"UPDATE sieve_team_v1 SET state='bad',elapsed=max(1,?-started) WHERE bot=? AND ticket=? AND block=? AND state='busy'",args:[now,bot,j.ticket,j.block]});
+  }
+  queries.push({sql:`SELECT a.ticket,a.block,a.state,EXISTS(SELECT 1 FROM sieve_team_v1 b WHERE b.block=a.block AND b.state='ok') AS covered FROM sieve_team_v1 a WHERE a.bot=? AND a.ticket IN (${keys})`,args});
   const rows=(await db.batch(queries,'write')).at(-1).rows;
   snapshot=null;overviewCache=null;
   for(const j of items)dotCache.delete(j.block>>10);
-  return {states:items.map(j=>{
+  const states=[],covered=[];
+  for(const j of items){
    const r=rows.find(r=>r.ticket===j.ticket&&Number(r.block)===j.block);
-   return r?.state==='ok'?'ok':r?.state==='bad'?'bad':'stale';
-  })};
+   const already=!!(j.good&&r?.covered&&r.state!=='ok');
+   states.push(!j.good?'bad':r?.state==='ok'||already?'ok':r?.state==='bad'?'bad':'stale');
+   covered.push(already);
+  }
+  return {states,covered};
  }
  if(d.action==='claim'){
   await sql("UPDATE sieve_team_v1 SET state='expired' WHERE state='busy' AND until_ms<=?",now);
   const ticket=crypto.randomUUID();
   // An unsuccessful attempt leaves a hole. Prefer it over the next fresh block.
   const r=await sql(`WITH candidate AS (SELECT COALESCE(
-   (SELECT MIN(a.block) FROM sieve_team_v1 a WHERE a.state IN ('expired','bad','released')
+   (SELECT MIN(a.block) FROM sieve_team_v1 a WHERE a.state IN ('expired','bad','released','superseded')
     AND NOT EXISTS(SELECT 1 FROM sieve_team_v1 b WHERE b.block=a.block AND b.${active})),
    (SELECT COALESCE(MAX(block)+1,0) FROM sieve_team_v1)) AS n)
    INSERT INTO sieve_team_v1(block,bot,ticket,started,until_ms,state)
