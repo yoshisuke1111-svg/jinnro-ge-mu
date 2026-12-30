@@ -119,7 +119,7 @@ async function atlas(sql,now,last,offset=0){
     min(CASE WHEN state='busy' THEN block END) AS block
     FROM sieve_team_v1 WHERE (state='busy' AND until_ms>?) OR
     (state='ok' AND started+elapsed>?) GROUP BY bot ORDER BY leases DESC,count DESC LIMIT 64`,now,now-60000);
-  const refined=await sql("SELECT substr(bot,1,8) AS label,sum(checked) AS count,sum(removed) AS removed,sum(state='ok') AS finished FROM (SELECT * FROM sieve_refine_v1 UNION ALL SELECT * FROM sieve_deep_v1) WHERE state='ok' AND until_ms-300000+elapsed>? GROUP BY bot LIMIT 64",now-60000);
+  const refined=await sql("SELECT substr(bot,1,8) AS label,sum(checked) AS count,sum(removed) AS removed,count(*) AS finished FROM (SELECT bot,checked,removed FROM sieve_refine_v1 WHERE state='ok' AND until_ms-300000+elapsed>? UNION ALL SELECT bot,checked,removed FROM sieve_deep_v1 WHERE state='ok' AND until_ms-300000+elapsed>?) GROUP BY bot LIMIT 64",now-60000,now-60000);
   const busy=await sql("SELECT block FROM sieve_team_v1 WHERE state='busy' AND until_ms>? LIMIT 256",now);
   const long=await sql("SELECT substr(bot,1,8) AS label,p,work FROM sieve_ll_v1 WHERE outcome IS NULL AND work>0 AND until_ms>? LIMIT 32",now+7*86400000-90000);
   return {offset,last,cells:cells.toString('base64'),units,removed,blocks:blocks.length,recent,refined,busy:busy.map(x=>x.block),long};
@@ -264,12 +264,13 @@ async function candidates(sql,d,now,last){
 let overviewCache;
 const dotCache=new Map();
 async function dotOverview(sql,now){
- if(overviewCache&&now-overviewCache.time<120000)return overviewCache.data;
+ if(overviewCache&&now-overviewCache.time<15000)return overviewCache.data;
  const data=(async()=>{
-  const rows=await sql("SELECT (block >> 10) AS page,count(*) AS n,max(removed>0) AS red,max(units>removed) AS blue,sum(units) AS units,sum(removed) AS removed,max(block) AS top FROM sieve_team_v1 WHERE state='ok' GROUP BY (block >> 10)");
+  const rows=await sql("SELECT page,n,reds>0 AS red,blues>0 AS blue,units,removed FROM sieve_page_counter_v1 WHERE n>0");
+  const top=(await sql("SELECT max(block) AS top FROM sieve_team_v1 WHERE state='ok'"))[0].top??-1;
   const a=Buffer.alloc((1+(wideLast>>10))*2);
   for(const r of rows)a.writeUInt16LE(r.n+2048*r.red+4096*r.blue,2*r.page);
-  return {pages:a.toString('base64'),blocks:rows.reduce((n,r)=>n+r.n,0),units:rows.reduce((n,r)=>n+r.units,0),removed:rows.reduce((n,r)=>n+r.removed,0),top:rows.reduce((n,r)=>Math.max(n,r.top),-1)};
+  return {pages:a.toString('base64'),blocks:rows.reduce((n,r)=>n+r.n,0),units:rows.reduce((n,r)=>n+r.units,0),removed:rows.reduce((n,r)=>n+r.removed,0),top};
  })();
  overviewCache={time:now,data};
  try{return await data;}catch(e){overviewCache=null;throw e;}
@@ -312,6 +313,41 @@ async function dotPage(sql,now,page){
  dotCache.delete(page);dotCache.set(page,{time:now,data});
  if(dotCache.size>32)dotCache.delete(dotCache.keys().next().value);
  try{return await data;}catch(e){dotCache.delete(page);throw e;}
+}
+
+// Materialized counters: initialize once from exact saved rows, then update
+// in the same transaction as each source row. Never replace proof records.
+async function ensureCounters(db){
+ const page='sieve_page_counter_v1',bots='sieve_bot_counter_v1',meta='sieve_counter_meta_v1';
+ await db.execute(`CREATE TABLE IF NOT EXISTS ${meta}(version INTEGER PRIMARY KEY)`);
+ if((await db.execute(`SELECT version FROM ${meta} WHERE version=1`)).rows.length)return;
+ const query=[];
+ const add=sql=>query.push({sql,args:[]});
+ add(`CREATE TABLE IF NOT EXISTS ${page}(page INTEGER PRIMARY KEY,n INTEGER NOT NULL,units INTEGER NOT NULL,removed INTEGER NOT NULL,reds INTEGER NOT NULL,blues INTEGER NOT NULL)`);
+ add(`CREATE TABLE IF NOT EXISTS ${bots}(bot TEXT PRIMARY KEY,units INTEGER NOT NULL,removed INTEGER NOT NULL,good INTEGER NOT NULL,bad INTEGER NOT NULL,ms INTEGER NOT NULL,timedUnits INTEGER NOT NULL)`);
+ add(`INSERT INTO ${page} SELECT block>>10,count(*),sum(units),sum(removed),sum(removed>0),sum(units>removed) FROM sieve_team_v1 WHERE state='ok' AND NOT EXISTS(SELECT 1 FROM ${meta} WHERE version=1) GROUP BY block>>10`);
+ add(`INSERT INTO ${bots} SELECT bot,sum(units),sum(removed),sum(state='ok'),sum(state='bad'),sum(CASE WHEN state='ok' AND started>0 THEN elapsed ELSE 0 END),sum(CASE WHEN state='ok' AND started>0 THEN units ELSE 0 END) FROM sieve_team_v1 WHERE state IN ('ok','bad') AND NOT EXISTS(SELECT 1 FROM ${meta} WHERE version=1) GROUP BY bot`);
+ const delta=(r,sign)=>`
+ INSERT INTO ${page}(page,n,units,removed,reds,blues)
+ SELECT ${r}.block>>10,${sign},${sign}*${r}.units,${sign}*${r}.removed,${sign}*(${r}.removed>0),${sign}*(${r}.units>${r}.removed) WHERE ${r}.state='ok'
+ ON CONFLICT(page) DO UPDATE SET n=n+excluded.n,units=units+excluded.units,removed=removed+excluded.removed,reds=reds+excluded.reds,blues=blues+excluded.blues;
+ INSERT INTO ${bots}(bot,units,removed,good,bad,ms,timedUnits)
+ SELECT ${r}.bot,${sign}*${r}.units,${sign}*${r}.removed,${sign}*(${r}.state='ok'),${sign}*(${r}.state='bad'),
+ ${sign}*(CASE WHEN ${r}.state='ok' AND ${r}.started>0 THEN ${r}.elapsed ELSE 0 END),${sign}*(CASE WHEN ${r}.state='ok' AND ${r}.started>0 THEN ${r}.units ELSE 0 END) WHERE ${r}.state IN ('ok','bad')
+ ON CONFLICT(bot) DO UPDATE SET units=units+excluded.units,removed=removed+excluded.removed,good=good+excluded.good,bad=bad+excluded.bad,ms=ms+excluded.ms,timedUnits=timedUnits+excluded.timedUnits;`;
+ add(`CREATE TRIGGER IF NOT EXISTS sieve_counter_insert_v1 AFTER INSERT ON sieve_team_v1 WHEN NEW.state IN ('ok','bad') BEGIN ${delta('NEW',1)} END`);
+ add(`CREATE TRIGGER IF NOT EXISTS sieve_counter_update_v1 AFTER UPDATE OF state,units,removed,bot,block,started,elapsed ON sieve_team_v1 WHEN OLD.state IN ('ok','bad') OR NEW.state IN ('ok','bad') BEGIN ${delta('OLD',-1)} ${delta('NEW',1)} END`);
+ add(`CREATE TRIGGER IF NOT EXISTS sieve_counter_delete_v1 AFTER DELETE ON sieve_team_v1 WHEN OLD.state IN ('ok','bad') BEGIN ${delta('OLD',-1)} END`);
+ add("CREATE TABLE IF NOT EXISTS sieve_refine_counter_v1(stage INTEGER PRIMARY KEY,blocks INTEGER NOT NULL,checked INTEGER NOT NULL,removed INTEGER NOT NULL)");
+ for(const [stage,table] of [[1,'sieve_refine_v1'],[2,'sieve_deep_v1']]){
+  add(`INSERT INTO sieve_refine_counter_v1 SELECT ${stage},count(*),coalesce(sum(checked),0),coalesce(sum(removed),0) FROM ${table} WHERE state='ok' HAVING NOT EXISTS(SELECT 1 FROM ${meta} WHERE version=1)`);
+  const change=(r,sign)=>`UPDATE sieve_refine_counter_v1 SET blocks=blocks+${sign},checked=checked+${sign}*${r}.checked,removed=removed+${sign}*${r}.removed WHERE stage=${stage} AND ${r}.state='ok';`;
+  add(`CREATE TRIGGER IF NOT EXISTS sieve_refine_counter_ins_${stage} AFTER INSERT ON ${table} WHEN NEW.state='ok' BEGIN ${change('NEW',1)} END`);
+  add(`CREATE TRIGGER IF NOT EXISTS sieve_refine_counter_upd_${stage} AFTER UPDATE OF state,checked,removed ON ${table} WHEN OLD.state='ok' OR NEW.state='ok' BEGIN ${change('OLD',-1)} ${change('NEW',1)} END`);
+  add(`CREATE TRIGGER IF NOT EXISTS sieve_refine_counter_del_${stage} AFTER DELETE ON ${table} WHEN OLD.state='ok' BEGIN ${change('OLD',-1)} END`);
+ }
+ add(`INSERT OR IGNORE INTO ${meta}(version) VALUES(1)`);
+ await db.batch(query,'write');
 }
 
 let teamReady,blockedUntil=0,readable=false;
@@ -371,6 +407,9 @@ async function team(db,d){
   await db.execute("CREATE INDEX IF NOT EXISTS sieve_team_recent_ok ON sieve_team_v1(started+elapsed) WHERE state='ok'");
   await db.execute("CREATE INDEX IF NOT EXISTS sieve_refine_bot_state ON sieve_refine_v1(bot,state)");
   await db.execute("CREATE INDEX IF NOT EXISTS sieve_deep_bot_state ON sieve_deep_v1(bot,state)");
+  await db.execute("CREATE INDEX IF NOT EXISTS sieve_refine_recent_ok ON sieve_refine_v1(until_ms-300000+elapsed) WHERE state='ok'");
+  await db.execute("CREATE INDEX IF NOT EXISTS sieve_deep_recent_ok ON sieve_deep_v1(until_ms-300000+elapsed) WHERE state='ok'");
+  await ensureCounters(db);
  })().catch(e=>{teamReady=null;throw e});
  try{await teamReady;}catch(e){
   if(e.code!=='BLOCKED')throw e;
@@ -383,7 +422,7 @@ async function team(db,d){
   }
  }
  const limited=Date.now()<blockedUntil;
- if(limited&&(!readable||!['candidates','read','reds','redlist','dotmap','pixels','tiles','roommarks','atlas','refinestats'].includes(d.action)||d.owner)){
+ if(limited&&(!readable||!['candidates','read','reds','redlist','pixels','tiles','roommarks','atlas'].includes(d.action)||d.owner)){
   throw Object.assign(Error('blocked'),{code:'BLOCKED'});
  }
  const sql=async(sql,...args)=>(await db.execute({sql,args})).rows;
@@ -451,7 +490,7 @@ async function team(db,d){
   return {saved:!!saved[1].rowsAffected};
  }
  if(d.action==='refinestats'){
-  const r=(await cachedStat('refine:'+stage,now,60000,()=>sql(`SELECT count(*) AS blocks,coalesce(sum(checked),0) AS checked,coalesce(sum(removed),0) AS removed FROM ${rt} WHERE state='ok'`)))[0];
+  const r=(await sql('SELECT blocks,checked,removed FROM sieve_refine_counter_v1 WHERE stage=?',stage))[0];
   return r;
  }
  if(d.action==='refineclaim'){
@@ -621,7 +660,7 @@ async function team(db,d){
  }
  const overview=await dotOverview(sql,now);
  const all={blocks:overview.blocks,units:overview.units,removed:overview.removed,top:overview.top};
- const rows=await cachedStat('bots',now,120000,()=>sql(`SELECT bot,sum(units) AS units,sum(removed) AS removed,sum(state='ok') AS good,sum(state='bad') AS bad,sum(CASE WHEN state='ok' AND started>0 THEN elapsed ELSE 0 END) AS ms,sum(CASE WHEN state='ok' AND started>0 THEN units ELSE 0 END) AS timedUnits FROM sieve_team_v1 WHERE state IN ('ok','bad') GROUP BY bot ORDER BY units DESC`));
+ const rows=await cachedStat('bots',now,15000,()=>sql('SELECT * FROM sieve_bot_counter_v1 WHERE good+bad>0 ORDER BY units DESC'));
  const bots=[...rows.filter(r=>r.bot===bot),...rows.filter(r=>r.bot!==bot)].slice(0,12).map(({bot:b,...r})=>({...r,label:b.slice(0,8),mine:b===bot?1:0}));
  const live=await sql("SELECT count(distinct bot) AS n FROM sieve_team_v1 WHERE state='busy' AND until_ms>?",now);
  return {all,bots,live:live[0].n,asOf:overviewCache?.time||now};
