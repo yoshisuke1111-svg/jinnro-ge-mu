@@ -321,6 +321,8 @@ async function team(db,d){
   await db.execute("CREATE TABLE IF NOT EXISTS sieve_room_v1(p INTEGER NOT NULL,kind TEXT NOT NULL,step INTEGER NOT NULL,r TEXT NOT NULL,verdict TEXT NOT NULL,factor TEXT,PRIMARY KEY(p,kind))");
   await db.execute("CREATE TABLE IF NOT EXISTS sieve_room_task_v1(p INTEGER NOT NULL,kind TEXT NOT NULL,step INTEGER NOT NULL,slot INTEGER NOT NULL,bot TEXT,ticket TEXT,until_ms INTEGER NOT NULL DEFAULT 0,value TEXT,PRIMARY KEY(p,kind,step,slot))");
   await db.execute("CREATE TABLE IF NOT EXISTS sieve_room_member_v1(p INTEGER NOT NULL,kind TEXT NOT NULL,bot TEXT NOT NULL,seen INTEGER NOT NULL,PRIMARY KEY(p,kind,bot))");
+  await db.execute("CREATE TABLE IF NOT EXISTS sieve_number_v1(num INTEGER PRIMARY KEY,bot TEXT UNIQUE NOT NULL)");
+  await db.execute("CREATE TABLE IF NOT EXISTS sieve_resume_v1(stage INTEGER,block INTEGER,partial TEXT NOT NULL,PRIMARY KEY(stage,block))");
   await db.execute("CREATE TABLE IF NOT EXISTS sieve_fleet_v1(bot TEXT PRIMARY KEY, score INTEGER NOT NULL, lanes INTEGER NOT NULL, willing INTEGER NOT NULL, seen INTEGER NOT NULL)");
   await db.execute("CREATE TABLE IF NOT EXISTS sieve_ll_v1(p INTEGER PRIMARY KEY, block INTEGER NOT NULL, bot TEXT, ticket TEXT, until_ms INTEGER DEFAULT 0,work INTEGER DEFAULT 0, outcome TEXT, method TEXT, residue TEXT)");
   await db.execute("CREATE INDEX IF NOT EXISTS sieve_ll_block ON sieve_ll_v1(block)");
@@ -341,28 +343,91 @@ async function team(db,d){
  const offset=d.wide?Math.floor((d.block||0)/pageSize)*pageSize:0;
  const pageLast=Math.min(maxBlock,offset+pageSize-1);
  const stage=d.stage===2?2:1,rt=stage===2?'sieve_deep_v1':'sieve_refine_v1';
+ // Public numbers are stable. Never return device keys or reservation tokens here.
+ if(d.action==='crew'||d.action==='redlist'){
+  if(d.action==='redlist'){
+   await sql(`INSERT OR IGNORE INTO sieve_number_v1(bot)
+    SELECT bot FROM sieve_team_v1 WHERE state='ok'
+    UNION SELECT bot FROM sieve_refine_v1 WHERE state='ok'
+    UNION SELECT bot FROM sieve_deep_v1 WHERE state='ok'`);
+  }
+  const me=(await sql('SELECT num FROM sieve_number_v1 WHERE bot=?',bot))[0]?.num;
+  if(d.action==='redlist'){
+   const owners=await sql(`SELECT num FROM sieve_number_v1 ORDER BY num`);
+   const top=(await sql("SELECT coalesce(max(block),-1) AS top FROM sieve_team_v1 WHERE state='ok'"))[0].top;
+   return {me,owners,top};
+  }
+  const active=await sql(`SELECT n.num,r.block FROM ${rt} r JOIN sieve_number_v1 n ON n.bot=r.bot WHERE r.state='busy' AND r.until_ms>? ORDER BY n.num LIMIT 500`,now);
+  return {me,active};
+ }
+ if(d.action==='reds'){
+  if(d.rooms){
+   const rows=await sql("SELECT p,kind,factor FROM sieve_room_v1 WHERE verdict='composite' AND p>? ORDER BY p LIMIT 128",d.after);
+   return {rows,next:rows.length===128?rows.at(-1).p:null};
+  }
+  const rows=await sql(`SELECT t.block,t.result,t.removed,n.num AS a,n1.num AS b,n2.num AS c
+    FROM sieve_team_v1 t LEFT JOIN sieve_refine_v1 r ON r.block=t.block AND r.state='ok'
+    LEFT JOIN sieve_deep_v1 s ON s.block=t.block AND s.state='ok'
+    LEFT JOIN sieve_number_v1 n ON n.bot=t.bot LEFT JOIN sieve_number_v1 n1 ON n1.bot=r.bot LEFT JOIN sieve_number_v1 n2 ON n2.bot=s.bot
+    WHERE t.state='ok' AND t.block>? AND t.block<=? AND t.removed>0 ORDER BY t.block LIMIT 96`,d.after,d.top);
+  const records=[];
+  for(const row of rows){
+   const hits=unpackHits(row.block,row.result);
+   if(hits.length!==row.removed)throw Error('count mismatch');
+   const groups=new Map();
+   for(const hit of hits){
+    const k=(hit[1]-1)/(2*hit[0]),num=(k<=256?row.a:k<=1024?row.b:row.c)||0;
+    if(d.owner&&d.owner!==num)continue;
+    if(!groups.has(num))groups.set(num,[]);
+    groups.get(num).push(hit);
+   }
+   for(const [num,a] of groups)records.push([row.block,num,packHits(row.block,a),a.length]);
+  }
+  return {records,next:rows.length===96?rows.at(-1).block:null};
+ }
+ if(d.action==='refinepulse'){
+  if(d.tickets.length)await sql(`UPDATE ${rt} SET until_ms=? WHERE bot=? AND state='busy' AND ticket IN (${d.tickets.map(()=>'?').join(',')})`,now+90000,bot,...d.tickets);
+  return {ok:true};
+ }
+ if(d.action==='refinepause'){
+  // Only gateway-verified chunks may be carried over. A stale owner cannot release a new lease.
+  if(!d.good)return {mismatch:true};
+  const saved=await db.batch([
+   {sql:`INSERT INTO sieve_resume_v1(stage,block,partial) SELECT ?,?,? WHERE EXISTS(SELECT 1 FROM ${rt} WHERE block=? AND bot=? AND ticket=? AND state='busy') ON CONFLICT(stage,block) DO UPDATE SET partial=excluded.partial`,args:[stage,d.block,JSON.stringify(d.partial),d.block,bot,d.ticket]},
+   {sql:`DELETE FROM ${rt} WHERE block=? AND bot=? AND ticket=? AND state='busy'`,args:[d.block,bot,d.ticket]}
+  ],'write');
+  return {saved:!!saved[1].rowsAffected};
+ }
  if(d.action==='refinestats'){
   const r=(await sql(`SELECT count(*) AS blocks,coalesce(sum(checked),0) AS checked,coalesce(sum(removed),0) AS removed FROM ${rt} WHERE state='ok'`))[0];
   return r;
  }
  if(d.action==='refineclaim'){
+  await sql('INSERT OR IGNORE INTO sieve_number_v1(bot) VALUES(?)',bot);
+  const me=(await sql('SELECT num FROM sieve_number_v1 WHERE bot=?',bot))[0].num;
   await sql(`DELETE FROM ${rt} WHERE state='busy' AND until_ms<=?`,now);
   const jobs=await sql(`INSERT OR IGNORE INTO ${rt}(block,bot,ticket,until_ms,state)
    SELECT block,?,lower(hex(randomblob(18))),?,'busy' FROM sieve_team_v1 t
    WHERE state='ok' AND units>removed AND ${stage===2?"EXISTS(SELECT 1 FROM sieve_refine_v1 p WHERE p.block=t.block AND p.state='ok') AND":''} NOT EXISTS(SELECT 1 FROM ${rt} r WHERE r.block=t.block)
    ORDER BY block LIMIT (SELECT max(0,min(?,24-count(*))) FROM ${rt} WHERE bot=? AND state='busy')
-   RETURNING block,ticket`,bot,now+300000,d.size,bot);
+   RETURNING block,ticket`,bot,now+(d.dynamic?90000:300000),d.size,bot);
   if(jobs.length){
    const rows=await sql("SELECT block,result,units FROM sieve_team_v1 WHERE state='ok' AND block IN ("+jobs.map(()=>'?').join(',')+")",...jobs.map(j=>j.block));
    const byBlock=new Map(rows.map(r=>[r.block,r]));
-   for(const j of jobs){const r=byBlock.get(j.block);j.hits=unpackHits(j.block,r.result);j.units=r.units;}
+   const parts=await sql('SELECT block,partial FROM sieve_resume_v1 WHERE stage=? AND block IN ('+jobs.map(()=>'?').join(',')+')',stage,...jobs.map(j=>j.block));
+   const marks=await sql("SELECT p FROM sieve_room_v1 WHERE verdict IN ('prime','composite') AND p BETWEEN ? AND ?",lowN(Math.min(...jobs.map(j=>j.block))),highN(Math.max(...jobs.map(j=>j.block))));
+   for(const j of jobs){const r=byBlock.get(j.block);j.hits=unpackHits(j.block,r.result);j.units=r.units;
+    if(d.dynamic){j.skip=marks.map(m=>m.p).filter(p=>blockN(p)===j.block);j.partial=JSON.parse(parts.find(a=>a.block===j.block)?.partial||'[]');}
+   }
   }
-  return {jobs};
+  return {jobs,me};
  }
  if(d.action==='refineread'){
   if(stage===2&&!(await sql("SELECT block FROM sieve_refine_v1 WHERE block=? AND state='ok'",d.block)).length)return {state:'prerequisite'};
   const r=(await sql(`SELECT coalesce(r.state,'missing') AS state,t.result,t.units FROM sieve_team_v1 t LEFT JOIN ${rt} r ON r.block=t.block WHERE t.block=? AND t.state='ok'`,d.block))[0];
-  return r?{state:r.state,hits:unpackHits(d.block,r.result),units:r.units}:{missing:true};
+  if(!r)return {missing:true};
+  const skip=(await sql("SELECT p FROM sieve_room_v1 WHERE verdict IN ('prime','composite') AND p BETWEEN ? AND ?",lowN(d.block),highN(d.block))).map(x=>x.p);
+  return {state:r.state,hits:unpackHits(d.block,r.result),units:r.units,skip};
  }
  if(d.action==='refinefree'){
   await sql(`DELETE FROM ${rt} WHERE block=? AND ticket=? AND bot=? AND state='busy'`,d.block,d.ticket,bot);
@@ -377,7 +442,7 @@ async function team(db,d){
   const before=unpackHits(d.block,r.result);
   if(JSON.stringify(before)!==JSON.stringify(d.base))return {stale:true};
   const merged=[...before,...d.hits].sort((a,b)=>a[0]-b[0]);
-  if(new Set(merged.map(x=>x[0])).size!==merged.length||merged.length>r.units||d.checked!==r.units-before.length)throw Error('refine coverage mismatch');
+  if(new Set(merged.map(x=>x[0])).size!==merged.length||merged.length>r.units||d.checked+(d.skipped||0)!==r.units-before.length)throw Error('refine coverage mismatch');
   const packed=packHits(d.block,merged);
   const res=await db.batch([
    {sql:`UPDATE sieve_team_v1 SET result=?,removed=? WHERE block=? AND state='ok' AND result=? AND NOT EXISTS(SELECT 1 FROM ${rt} WHERE block=? AND state='ok')`,args:[packed,merged.length,d.block,r.result,d.block]},
@@ -387,6 +452,7 @@ async function team(db,d){
    const latest=(await sql(`SELECT t.result,t.units FROM sieve_team_v1 t JOIN ${rt} r ON r.block=t.block WHERE t.block=? AND t.state='ok' AND r.state='ok'`,d.block))[0];
    return latest?{saved:true,duplicate:true,hits:unpackHits(d.block,latest.result),units:latest.units}:{stale:true};
   }
+  await sql('DELETE FROM sieve_resume_v1 WHERE stage=? AND block=?',stage,d.block);
   snapshot=null;overviewCache=null;dotCache.delete(d.block>>10);
   return {saved:true,hits:merged,units:r.units};
  }
