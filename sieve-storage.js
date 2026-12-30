@@ -601,7 +601,11 @@ async function sieveStorage(req,res,json,readBody){
   const mode=req.headers['x-sieve-storage-mode']||'legacy';
   if(mode==='team'&&req.method==='POST'){
     try{return json(res,200,await team(await client(),await readBody(req)));}
-    catch{return json(res,503,{error:'team storage unavailable'});}
+    catch(e){
+      const reason=String(e.message||'').match(/(?:blocked|quota|exceeded|limit|unauthorized|expired|forbidden|too many|database is locked|no such (?:column|table)|syntax error|too large|timeout|fetch failed|read.only|monthly|suspended|not found|too big|not authorized|not supported|SQLITE_[A-Z_]+|HTTP [0-9]+|[45][0-9][0-9])/ig);
+      console.warn('sieve team error',String(e.code||e.name).replace(/[^A-Za-z0-9_]/g,'').slice(0,45),reason?.slice(0,8).join(' '),e.stack?.split('\n').find(l=>l.includes('sieve-storage.js:'))?.match(/sieve-storage.js:\d+/)?.[0]);
+      return json(res,503,{error:'team storage unavailable'});
+    }
   }
   const privateSave=/^device-[a-f0-9]{64}$/.test(mode);
   if(!privateSave&&!['legacy','normal','mersenne'].includes(mode))return json(res,400,{error:'invalid mode'});
